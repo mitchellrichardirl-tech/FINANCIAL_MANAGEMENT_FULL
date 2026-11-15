@@ -1397,3 +1397,126 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
   documents current behaviour.
 - **Risk:** low. Only matters if the frontend round-trips the echoed params;
   worth a quick check of how the search view uses them.
+
+# Upload route bugs found while adding tests for `uploads.py` helpers
+
+## 27. `FieldValidator.integer()` doesn't exist — both upload validators always raise
+- **Where:** `src/api/utils/validators.py` (`FieldValidator`), called from
+  `src/api/routes/uploads.py`, `validate_create_upload()` and
+  `validate_update_upload()`.
+- **Symptom:** both functions call `.optional().integer(min_val=0)` for
+  `row_count` and `column_count`. `FieldValidator` has no `integer` method
+  (it has `required`, `optional`, `is_type`, `in_range`, `in_set`,
+  `transform`, `as_bool`, `strip_string`). The call is evaluated eagerly
+  whether or not the payload contains those keys, so **every** call raises
+  `AttributeError: 'FieldValidator' object has no attribute 'integer'` — a
+  500 from `POST /uploads` and `PUT /uploads/<id>` on any input.
+- **Fix:** add the method so the route code is unchanged:
+  ```python
+  def integer(self, min_val: Optional[int] = None, max_val: Optional[int] = None) -> 'FieldValidator':
+      """Coerce to int and optionally bound it."""
+      return (
+          self.transform(parse_int, f"{self.field_name} must be an integer")
+              .in_range(min_val, max_val)
+      )
+  ```
+  `parse_int` is defined later in the module but resolved at call time, so
+  that's fine. Decide on two edge cases first, because `int()` is lenient:
+  `5.7` truncates to `5` silently, and `True` becomes `1`. If either should
+  be rejected, check `isinstance` (excluding `bool`, and requiring
+  `float.is_integer()`) before transforming.
+- **Related:** #22 (`in_range` on non-numeric input) and #23 (`in_range`
+  doesn't set `_stopped`). Building `integer()` on `transform` first keeps #22
+  unreachable from this path, but fix all three together.
+- **Tests:** `TestValidateCreateUpload` and `TestValidateUpdateUpload` in
+  `tests/test_api/test_routes/test_uploads.py` (module path assumed). They
+  fail with `AttributeError` until this lands, so fix and tests go in the
+  same commit. Add a direct `FieldValidator.integer` test in
+  `test_validators.py` covering `"5"`, `5`, `"abc"`, `-1`, `None` (optional),
+  and whichever of `5.7` / `True` you decide to reject.
+- **Risk:** low to fix; high impact while unfixed. It's worth grepping for
+  other `validator.field(...)` chains calling methods that don't exist
+  (`.integer`, `.string`, `.boolean`, …) — a quick way is to import every
+  route module and run a payload through each `validate_*` helper.
+
+## 28. `strip_string()` doesn't type-check, so non-strings pass through
+- **Where:** `src/api/utils/validators.py`, `FieldValidator.strip_string()`.
+- **Symptom:** the method only acts `if isinstance(self.value, str)`; any
+  other type is returned unchanged and unreported. `{"filename": 123}`,
+  `{"file_type": ["csv"]}` and `{"filename": {"a": 1}}` all validate
+  successfully, and the repository then receives a non-string for a TEXT
+  column (SQLite will happily store an int there).
+- **Fix:** either make `strip_string()` fail with a `type_error` when the
+  value isn't a `str` (matching `is_type`), or add a separate
+  `.string()` step and chain it explicitly. The first is simpler, but check
+  callers — anything relying on `strip_string()` being a no-op for numbers
+  would start failing.
+- **Test:** `test_uploads.py::TestValidateCreateUpload::test_non_string_filename_rejected`
+  is already written and marked `xfail(strict=True)`; remove the marker in
+  the same commit as the fix.
+- **Risk:** low to medium. Behavioural change for every field validated with
+  `strip_string()`, so re-run the API suite.
+
+## 29. Validation failures lose their code and field
+- **Where:** `src/api/routes/uploads.py`, both validators (the final
+  `if not validator.is_valid()` block). The same pattern is probably
+  repeated in other route modules — grep for
+  `invalid_value(validator.first_error_message())`.
+- **Symptom:** the first validator error is re-raised as
+  `invalid_value(message)`, discarding two things the validator already knew:
+  - `field` is left as `None`, so the client can't highlight the offending
+    input.
+  - `code` is always `INVALID_VALUE`, even for a missing required field
+    (which the validator tagged `"required"` and `ErrorCode.REQUIRED_FIELD`
+    exists for). The frontend can't distinguish "missing" from "malformed".
+- **Fix:** add one shared helper rather than patching each route:
+  ```python
+  def raise_first_error(validator: RequestValidator) -> None:
+      err = validator.errors[0]
+      if err.code == 'required':
+          raise required(err.field)
+      raise invalid_value(err.message, field=err.field)
+  ```
+  and replace the repeated block. Map the other validator codes
+  (`type_error`, `min_value`, `transform_error`, …) to `ErrorCode` values if
+  you want finer granularity.
+- **Tests:** `assert_invalid()` in `test_uploads.py` currently asserts
+  `code == INVALID_VALUE` and doesn't check `field`. Update it with the fix,
+  and assert `field` for at least the required and range cases.
+- **Risk:** low. Needs a frontend check that nothing keys off
+  `INVALID_VALUE` for missing fields.
+
+## 30. Non-object JSON bodies crash the route instead of returning 400
+- **Where:** `src/api/routes/uploads.py`, `create_upload()`,
+  `update_upload()` and `update_upload_data_row()`, plus the validators they
+  call.
+- **Symptom:** the only body check is `if not data`. A truthy non-dict —
+  `[1, 2]`, `"abc"`, `5` — passes it and reaches `data.keys()` in
+  `logger.debug(...)` (AttributeError) or `'row_data' not in data`
+  (TypeError for an int), which `handle_errors` presumably turns into a 500.
+- **Fix:** check the type once, in the `require_json` decorator if it's the
+  natural home, otherwise in each handler:
+  ```python
+  if not isinstance(data, dict):
+      raise invalid_value('Request body must be a JSON object')
+  ```
+  which also makes the `if not data: raise required('Request body')` branch
+  the only one left for `{}`.
+- **Tests:** parametrise `[1, 2]`, `"abc"`, `5` against both validators and
+  the three routes; expect 400.
+- **Risk:** very low.
+
+## 31. `columns` accepts any type
+- **Where:** `src/api/routes/uploads.py`, both validators —
+  `validator.field('columns').optional()` with nothing after it.
+- **Symptom:** `"columns": 42`, `"columns": "a,b"` and
+  `"columns": {"x": 1}` all validate. Whether that's a bug depends on what
+  the repository does with it (JSON-serialises it? stores it verbatim?).
+- **Fix:** decide the intended shape. If it's a list of strings,
+  `.optional().is_type(list)` plus a per-element check (or a small
+  `list_of_strings()` validator method) covers it.
+- **Tests:** none yet — write them once the shape is decided. A
+  characterisation test documenting the current behaviour would be worth
+  adding in the meantime so the change is visible in the diff.
+- **Risk:** low, but check what existing uploads store in `columns` before
+  tightening, so the update route doesn't start rejecting round-tripped data.
