@@ -1,8 +1,21 @@
-Three distinct drift points, none blocking Phase 1:
+# Backlog
 
-1. **`Receipt` dataclass vs `receipts` table.** The dataclass is a pipeline working object, not a row model. Field names differ (`extracted_text` ↔ `raw_text`), types differ (`confidence: float` ↔ `INTEGER 0–3`), DB columns absent from the dataclass (`metadata`, `created_at`, `updated_at`), and the repository hand-maps scalars in `save()`/`update()`. Phase 1 adds `status` to the table — it will have no dataclass counterpart, widening the gap. Backlog: split into `ReceiptPipelineState` (numpy etc.) and a `ReceiptRecord` row model that the repository reads/writes; or adopt a single `row_to_model` path.
-2. **`Transaction` dataclass vs table.** Closer, but typed loosely (`deleted_at: str`), and `receipt_id` will become a denormalised mirror of `receipt_links` after Phase 1. Backlog: mark it derived in the docstring; drop it when split-receipts lands.
-3. **Frontend `ErrorCode` mirrors backend enum by hand** — already missing `CONFLICT` and `UNSUPPORTED_FILE_TYPE`. Backlog: generate from backend or add a test that diffs them.
+_Last reviewed against the code: 2026-12-05 (`main` after #21, plus all branches)._
+
+## Unmerged branches with live work
+
+| Branch | Last commit | Covers |
+|---|---|---|
+| `feature/frontend-receipt-lifecycle` | 2026-10-15 | Receipt lifecycle Phase 1 §8–§9 (Session/Unlinked tabs, status vocabulary, link/unlink flow, `receipts:changed` event). Items marked *(branch)* below. |
+| `feature/hide-uploads-without-transactions` | 2026-08-06 | Hides uploads with no live transactions; returns a real `total` in pagination — mostly fixes bug #25. |
+
+Superseded by merged PRs (safe to delete once confirmed): `feature/worker-timeout`, `feature/receipt-lifecyle`, `backup/receipt-lifecycle`, `rebase/receipt-lifecycle` (identical to `main` after #20). The stray local branch `refs/heads/origin/main` points at the same commit as `feature/worker-timeout`.
+
+## Quick status
+
+- **Receipt lifecycle Phase 1:** backend done; frontend mostly done on an unmerged branch; nav badge, `ReceiptUploadModal` event and frontend tests outstanding.
+- **Phases 2–4, Split transactions, Undo delete, temp-file fencing:** not started.
+- **Numbered bugs #1–#32:** all open except #27 (fixed) and #25 (mostly fixed on an unmerged branch). Each marked bug has a strict `xfail` test — 39 xfails confirmed on 2026-12-05.
 
 # Receipt lifecycle
 
@@ -12,17 +25,17 @@ Three distinct drift points, none blocking Phase 1:
 
 ### 1. Config
 
-- [ ] Add `RECEIPT_MATCH_DATE_TOLERANCE_DAYS` (env, default `5`) to `create_app` config.
-- [ ] Add `RECEIPT_AUTO_LINK_THRESHOLD` (env, default `0.98`) — unused in Phase 1, reserved.
-- [ ] Add `RECEIPT_MATCH_AMOUNT_TOLERANCE` (env, default `0.01`).
-- [ ] Log the three values in the existing config debug line.
+- [x] Add `RECEIPT_MATCH_DATE_TOLERANCE_DAYS` (env, default `5`) to `create_app` config. *(now in `src/config.py` `Settings`)*
+- [x] Add `RECEIPT_AUTO_LINK_THRESHOLD` (env, default `0.98`) — unused in Phase 1, reserved.
+- [x] Add `RECEIPT_MATCH_AMOUNT_TOLERANCE` (env, default `0.01`).
+- [x] Log the three values in the existing config debug line.
 
 ### 2. Schema & migrations (`migrations.py`)
 
-- [ ] Add `_has_table(table)` guard helper alongside `_has_column`.
-- [ ] Append migration `receipts.status`: `ALTER TABLE receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','unlinked','linked'))`.
-- [ ] Append migration `receipts.confirmed_at`: nullable `TIMESTAMP DEFAULT NULL`.
-- [ ] Append migration `receipt_links`:
+- [x] Add `_has_table(table)` guard helper alongside `_has_column`.
+- [x] Append migration `receipts.status`: `ALTER TABLE receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','unlinked','linked'))`.
+- [x] Append migration `receipts.confirmed_at`: nullable `TIMESTAMP DEFAULT NULL`.
+- [x] Append migration `receipt_links` *(as built, cardinality is enforced by the unique indexes `uq_receipt_links_receipt_id` / `uq_receipt_links_transaction_id`, not table constraints, so relaxing them needs no table rebuild)*:
   ```
   CREATE TABLE receipt_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,22 +47,22 @@ Three distinct drift points, none blocking Phase 1:
     UNIQUE (uq_receipt_links_transaction_id)      -- relax for split transactions later
   )
   ```
-- [ ] Append migration `receipts.backfill_status_and_links` (same migration as above or next entry):
+- [x] Append migration `receipts.backfill_status_and_links` (same migration as above or next entry):
   - `INSERT OR IGNORE INTO receipt_links (receipt_id, transaction_id, link_source) SELECT receipt_id, id, 'manual' FROM transactions WHERE receipt_id IS NOT NULL ORDER BY deleted_at`
   - `UPDATE receipts SET status='linked', confirmed_at=updated_at WHERE id IN (SELECT receipt_id FROM receipt_links)`
   - `UPDATE receipts SET status='unlinked', confirmed_at=updated_at WHERE status='pending' AND vendor IS NOT NULL` (pre-existing confirmed-but-unlinked rows)
-- [ ] Add indexes to `INDEXES`: `receipt_links(transaction_id)`, `receipts(status)`, partial `receipts(date) WHERE status != 'linked'`.
-- [ ] Leave `transactions.receipt_id` in place as a mirror (export view, `find_matching_transactions`, formatters all read it). Add `# derived from receipt_links` comment to `Transaction` dataclass.
-- [ ] Add backlog note: drop `transactions.receipt_id` + rewrite `export` view when split receipts land.
+- [x] Add indexes to `INDEXES`: `receipt_links(transaction_id)`, `receipts(status)`, partial `receipts(date) WHERE status != 'linked'`. *(`receipt_links(transaction_id)` is covered by its unique index)*
+- [ ] Leave `transactions.receipt_id` in place as a mirror (export view, `find_matching_transactions`, formatters all read it). Add `# derived from receipt_links` comment to `Transaction` dataclass. — *Column left in place ✔; dataclass comment still missing.*
+- [x] Add backlog note: drop `transactions.receipt_id` + rewrite `export` view when split receipts land. *(see Phase 4 / Model drift)*
 
 ### 3. Repository layer
 
 #### `ReceiptRepository`
 ~~- [ ] Include `status`, `confirmed_at`, and `linked_transaction_id` (via `LEFT JOIN receipt_links`) in `get_by_id` and all row reads.~~
-- [ ] Extend `update()` with `status` and `confirmed_at` sentinel params.
-- [ ] Add `list(status: list[str] | None, vendor, date_from, date_to, amount_min, amount_max, q, limit, offset, sort, direction)` → `(rows, total)`.
-- [ ] Add `count_by_status()` → `{pending, unlinked, linked}`.
-- [ ] Ensure `save()` (called from stream processors) writes `status='pending'` explicitly.
+- [ ] Extend `update()` with `status` and `confirmed_at` sentinel params. — *Probably unnecessary: `ReceiptLinkService` writes status/`confirmed_at` directly. Decide and close.*
+- [x] Add `list(status: list[str] | None, vendor, date_from, date_to, amount_min, amount_max, q, limit, offset, sort, direction)` → `(rows, total)`.
+- [x] Add `count_by_status()` → `{pending, unlinked, linked}`.
+- [ ] Ensure `save()` (called from stream processors) writes `status='pending'` explicitly. — *Currently relies on the column `DEFAULT 'pending'`; functionally correct.*
 
 ReceiptLinkService owns the SQL - it's the single write to the table
 ~~### New `ReceiptLinkRepository`~~
@@ -58,107 +71,111 @@ ReceiptLinkService owns the SQL - it's the single write to the table
 ~~- [ ] `delete_by_receipt(receipt_id)`, `delete_by_transaction(transaction_id)`.~~
 
 #### `TransactionRepository`
-- [ ] Change `find_matching_transactions` default `date_tolerance_days` to read from config at call site (route), not hard-coded `7`.
-- [ ] Route `link_receipt_to_transaction` through the new link service (or deprecate and delegate).
-- [ ] Check soft-delete / unsplit paths: verify soft-delete paths leave receipt_links untouched; add test.
+- [x] Change `find_matching_transactions` default `date_tolerance_days` to read from config at call site (route), not hard-coded `7`. *(both routes pass config; the repo default of `7` is now unused)*
+- [x] Route `link_receipt_to_transaction` through the new link service (or deprecate and delegate).
+- [x] Check soft-delete / unsplit paths: verify soft-delete paths leave receipt_links untouched; add test. *(`test_soft_delete_keeps_receipt_linked`; unsplit doesn't exist yet)*
 
 ### 4. New service: `ReceiptLinkService`
 
-Single writer for all link state. Wrap in one `db.transaction()`.
+Single writer for all link state. Wrap in one `db.transaction()`. *(`src/services/receipt_links.py`)*
 
-- [ ] `link(receipt_id, transaction_id, source='manual')`:
+- [x] `link(receipt_id, transaction_id, source='manual')`:
   - validate receipt exists, status ∈ {pending, unlinked}; else `AppError(CONFLICT, entity='Receipt')`.
   - validate source ∈ {manual, auto, import}
   - validate transaction exists, live, has no existing link; else `AppError(CONFLICT, entity='Transaction')`.
   - insert `receipt_links`; set `transactions.receipt_id`; set `receipts.status='linked'`, `confirmed_at` if null.
   - return `{receipt, transaction}` formatted.
-- [ ] `unlink_receipt(receipt_id)`: delete link, null `transactions.receipt_id`, set `status='unlinked'`.
-- [ ] `unlink_transaction(transaction_id)`: same, keyed by transaction (used by transaction delete paths).
-- [ ] `confirm(receipt_id, fields)`: existing `confirm_receipt` logic + set `status='unlinked'` if currently `pending`, set `confirmed_at`.
-- [ ] Unlinked view filter "linked to a deleted transaction" with a Release action, since those receipts are otherwise stranded if the transaction is never restored.
+- [x] `unlink_receipt(receipt_id)`: delete link, null `transactions.receipt_id`, set `status='unlinked'`.
+- [x] `unlink_transaction(transaction_id)`: same, keyed by transaction (used by transaction delete paths).
+- [x] `confirm(receipt_id, fields)`: existing `confirm_receipt` logic + set `status='unlinked'` if currently `pending`, set `confirmed_at`.
+- ~~[ ] Unlinked view filter "linked to a deleted transaction" with a Release action~~ — moved to Phase 4 (duplicate).
 
 ### 5. Routes — `receipts.bp`
 
-- [ ] `GET /receipts` — query params from §3 `list()`; default `status=pending,unlinked`; response `{receipts: [...], total, limit, offset}`. Validate `status` values → `invalid_value(field='status')`.
-- [ ] `GET /receipts/summary` — `count_by_status()`.
-- [ ] `GET /receipts/<id>` — full receipt via `ReceiptFormatter.detail()` (add formatter method; include `extracted_data` shape the frontend already consumes: `vendor, date, amount, confidence, selected_method, raw_text`).
-- [ ] `PATCH /receipts/<id>` — edit vendor/date/amount on `pending`/`unlinked`; reject on `linked` with `CONFLICT`.
-- [ ] `GET /receipts/<id>/candidates` — call `find_matching_transactions` using stored receipt fields, `amount * -1`, config tolerances, `include_matched=False`.
-- [ ] `POST /receipts/<id>/link` — body `{transaction_id}`; `ReceiptLinkService.link`; 200.
-- [ ] `DELETE /receipts/<id>/link` — `unlink_receipt`.
-- [ ] Modify `POST /receipts/confirm` → delegate to `ReceiptLinkService.confirm`; return `status` in payload.
-- [ ] Modify `DELETE /receipts/<id>` → refuse when `linked` (`HAS_DEPENDENCIES`, dependency `'transaction'`) unless `?force=true`, which unlinks first.
-- [ ] Reconcile `/receipts/<id>/cancel` vs `DELETE /receipts/<id>`: keep one, alias the other, update `api.js`.
-- [ ] Pass config tolerances into `/transactions/search` handler.
-- [ ] Modify `POST /transactions/<id>/link-receipt` → delegate to `ReceiptLinkService.link`.
-- [ ] Modify `PUT /transactions/<id>` (used by `updateTransaction`): if `receipt_id` present in body, delegate to link service (or unlink on `null`); strip from generic update.
-- [ ] Add `CONFLICT` handling: ensure 409 status in `AppError` for new uses.
+- [x] `GET /receipts` — query params from §3 `list()`; default `status=pending,unlinked`; response `{receipts: [...], total, limit, offset}`. Validate `status` values → `invalid_value(field='status')`.
+- [x] `GET /receipts/summary` — `count_by_status()`.
+- [x] `GET /receipts/<id>` — full receipt via `ReceiptFormatter.detail()` (add formatter method; include `extracted_data` shape the frontend already consumes: `vendor, date, amount, confidence, selected_method, raw_text`).
+- [x] `PATCH /receipts/<id>` — edit vendor/date/amount on `pending`/`unlinked`; reject on `linked` with `CONFLICT`. *(built as `PUT`)*
+- [x] `GET /receipts/<id>/candidates` — call `find_matching_transactions` using stored receipt fields, `amount * -1`, config tolerances, `include_matched=False`.
+- [x] `POST /receipts/<id>/link` — body `{transaction_id}`; `ReceiptLinkService.link`; 200.
+- [x] `DELETE /receipts/<id>/link` — `unlink_receipt`.
+- [x] Modify `POST /receipts/confirm` → delegate to `ReceiptLinkService.confirm`; return `status` in payload.
+- [x] Modify `DELETE /receipts/<id>` → refuse when `linked` (`HAS_DEPENDENCIES`, dependency `'transaction'`) unless `?force=true`, which unlinks first.
+- [x] Reconcile `/receipts/<id>/cancel` vs `DELETE /receipts/<id>`: keep one, alias the other, update `api.js`. *(kept both: `/cancel` discards `pending` only and returns 409 otherwise; `DELETE` handles the rest)*
+- [x] Pass config tolerances into `/transactions/search` handler.
+- [x] Modify `POST /transactions/<id>/link-receipt` → delegate to `ReceiptLinkService.link`.
+- [x] Modify `PUT /transactions/<id>` (used by `updateTransaction`): if `receipt_id` present in body, delegate to link service (or unlink on `null`); strip from generic update. *(as built: `receipt_id` is rejected with 400 — callers must use the link endpoints)*
+- [x] Add `CONFLICT` handling: ensure 409 status in `AppError` for new uses.
 
 ### 6. Formatters
 
-- [ ] `ReceiptFormatter.summary` — add `status`, `confirmed_at`, `linked_transaction_id`.
-- [ ] `ReceiptFormatter.detail` — summary + `extracted_data` block + `file_path`/`stored_filename`.
-- [ ] Transaction formatter — add `receipt_status` where `receipt_*` fields already appear.
+- [x] `ReceiptFormatter.summary` — add `status`, `confirmed_at`, `linked_transaction_id`.
+- [x] `ReceiptFormatter.detail` — summary + `extracted_data` block + `file_path`/`stored_filename`.
+- [ ] Transaction formatter — add `receipt_status` where `receipt_*` fields already appear. — *No transaction formatter exists yet.*
 
 ### 7. Frontend — `features/receipts/api.js`
 
-- [ ] Add `listReceipts(params)`, `getReceipt(id)`, `updateReceipt(id, fields)`, `getReceiptCandidates(id)`, `linkReceipt(id, transactionId)`, `unlinkReceipt(id)`, `getReceiptsSummary()`.
-- [ ] Fix `deleteReceipt` to match the retained backend route.
-- [ ] Remove or fix `getReceiptImage` (binary endpoint behind JSON `apiCall`).
-- [ ] Add `CONFLICT` and `UNSUPPORTED_FILE_TYPE` to `lib/apiErrors.js` `ErrorCode` + message templates.
+- [x] Add `listReceipts(params)`, `getReceipt(id)`, `updateReceipt(id, fields)`, `getReceiptCandidates(id)`, `linkReceipt(id, transactionId)`, `unlinkReceipt(id)`, `getReceiptsSummary()`.
+- [x] Fix `deleteReceipt` to match the retained backend route. *(supports `{ force }`)*
+- [x] Remove or fix `getReceiptImage` (binary endpoint behind JSON `apiCall`). *(replaced by `receiptImageUrl()`)*
+- [x] Add `CONFLICT` and `UNSUPPORTED_FILE_TYPE` to `lib/apiErrors.js` `ErrorCode` + message templates. *(plus `INSUFFICIENT_CAPACITY`)*
 
 ### 8. Frontend — `ProcessReceipts.jsx`
 
-- [ ] Rename UI status `'saved'` → `'unlinked'` everywhere (`SelectableReceiptTable` borders/icons, badges, `selectNextReceipt`, counts). Treat server `status` as source of truth for server-loaded rows.
-- [ ] Normalise receipt objects to one shape: `{receipt_id, filename, status, extracted_data, linked_transaction_id, source: 'session' | 'server'}` via a `toReceiptRow()` helper used by both upload stream and `listReceipts`.
-- [ ] Replace left-column "Receipts" card body with a tabbed component `ReceiptListTabs`:
+> Items marked *(branch)* are done on `feature/frontend-receipt-lifecycle`, which is **not merged**. Next step: merge it, then finish the open items here and in §9–§12.
+
+- [x] *(branch)* Rename UI status `'saved'` → `'unlinked'` everywhere (`SelectableReceiptTable` borders/icons, badges, `selectNextReceipt`, counts). Treat server `status` as source of truth for server-loaded rows.
+- [x] *(branch)* Normalise receipt objects to one shape: `{receipt_id, filename, status, extracted_data, linked_transaction_id, source: 'session' | 'server'}` via a `toReceiptRow()` helper used by both upload stream and `listReceipts`. *(built as `fromStreamEvent()` / `fromServer()` in `model.js`)*
+- [x] *(branch)* Replace left-column "Receipts" card body with a tabbed component `ReceiptListTabs`: *(built as Session/Unlinked tabs in `ProcessReceipts` + `UnlinkedReceiptsPanel` + `useUnlinkedReceipts`)*
   - **Session** tab — existing behaviour.
   - **Unlinked (N)** tab — `listReceipts({status:'pending,unlinked'})`, filters (vendor text, date range, amount), pagination; refresh on link/delete/confirm.
-- [ ] On select of a server-sourced receipt, hydrate `editableData` from `getReceipt(id)`.
-- [ ] Enable vendor/date/amount inputs, Save, Generate Cash, Delete, and candidate list when `status ∈ {pending, unlinked}`; read-only only when `linked`.
-- [ ] Change Save: for `unlinked`, call `updateReceipt` instead of `confirmReceipt`.
-- [ ] Change `handleSelectTransaction`: `confirm/update` then `linkReceipt(receiptId, txn.id)`; drop `updateTransaction(..., {receipt_id})`.
-- [ ] Add "Unlink" button for `linked` receipts → `unlinkReceipt`; return row to `unlinked`.
-- [ ] Handle `CONFLICT` from link: toast + `setCandidateRefreshKey`.
-- [ ] Change status badge for `unlinked`: amber, label "Saved — not linked".
-- [ ] Change "Clear All" → "Clear session" with tooltip "Receipts stay available under Unlinked".
-- [ ] Update header count: `{pending} pending, {unlinked} unlinked, {linked} linked` (session tab) — reuse `summary` for Unlinked tab.
+- [x] *(branch)* On select of a server-sourced receipt, hydrate `editableData` from `getReceipt(id)`.
+- [x] *(branch)* Enable vendor/date/amount inputs, Save, Generate Cash, Delete, and candidate list when `status ∈ {pending, unlinked}`; read-only only when `linked`.
+- [x] *(branch)* Change Save: for `unlinked`, call `updateReceipt` instead of `confirmReceipt`.
+- [x] *(branch)* Change `handleSelectTransaction`: `confirm/update` then `linkReceipt(receiptId, txn.id)`; drop `updateTransaction(..., {receipt_id})`.
+- [x] *(branch)* Add "Unlink" button for `linked` receipts → `unlinkReceipt`; return row to `unlinked`.
+- [x] *(branch)* Handle `CONFLICT` from link: toast + `setCandidateRefreshKey`.
+- [x] *(branch)* Change status badge for `unlinked`: amber, label "Saved — not linked". *(branch uses orange for `unlinked`, amber for `pending`)*
+- [x] *(branch)* Change "Clear All" → "Clear session" with tooltip "Receipts stay available under Unlinked".
+- [ ] Update header count: `{pending} pending, {unlinked} unlinked, {linked} linked` (session tab) — reuse `summary` for Unlinked tab. — *Not found on the branch.*
 
 ### 9. Frontend — `SelectableReceiptTable.jsx`
 
-- [ ] Accept `status` values `pending | unlinked | linked`; update `STATUS_BORDER`, `STATUS_ICON_CLS`, `getStatusIcon`.
-- [ ] Make remove (✕) column optional via prop `showRemove` (hidden on Unlinked tab).
-- [ ] Accept `emptyMessage` prop.
+- [x] *(branch)* Accept `status` values `pending | unlinked | linked`; update `STATUS_BORDER`, `STATUS_ICON_CLS`, `getStatusIcon`.
+- [x] *(branch)* Make remove (✕) column optional via prop `showRemove` (hidden on Unlinked tab).
+- [ ] Accept `emptyMessage` prop. — *Branch has an `emptyTitle` default but no caller passes one for the Unlinked tab; check and close.*
 
 ### 10. Frontend — nav badge (`App.jsx`)
 
-- [ ] Add `ReceiptsNavLink` component: fetches `getReceiptsSummary()` on mount and on `receipts:changed` custom window event; renders `Process Receipts (N)` when `pending+unlinked > 0`.
-- [ ] Dispatch `receipts:changed` after confirm/link/unlink/delete in `ProcessReceipts` and `ReceiptUploadModal`.
+- [ ] Add `ReceiptsNavLink` component: fetches `getReceiptsSummary()` on mount and on `receipts:changed` custom window event; renders `Process Receipts (N)` when `pending+unlinked > 0`. — *Not started; `App.jsx` still renders a plain link.*
+- [ ] Dispatch `receipts:changed` after confirm/link/unlink/delete in `ProcessReceipts` and `ReceiptUploadModal`. — *`ProcessReceipts` done on the branch via `emitReceiptsChanged()`; `ReceiptUploadModal` still missing.*
 
 ### 11. Frontend — `ReceiptUploadModal.jsx` (Transactions page)
 
-- [ ] No UI change. Verify `linkReceipt` still works through the refactored `/transactions/<id>/link-receipt`.
+- [x] No UI change. Verify `linkReceipt` still works through the refactored `/transactions/<id>/link-receipt`. *(backend covered by `test_link_receipt_goes_through_service`)*
 - [ ] Dispatch `receipts:changed` on success.
 
 ### 12. Tests
 
 Backend
-- [ ] Migration: fresh DB and legacy DB (with linked `transactions.receipt_id`) both reach correct `status` and `receipt_links` rows; `user_version` stamped.
-- [ ] `ReceiptLinkService.link`: happy path; receipt already linked → 409; transaction already linked → 409; deleted transaction → 404; mirror column set.
-- [ ] `unlink_receipt` / `unlink_transaction`: status returns to `unlinked`, mirror nulled.
-- [ ] Transaction soft-delete releases receipt.
-- [ ] `GET /receipts` filters, pagination, invalid status → 400 with `field='status'`.
-- [ ] `GET /receipts/<id>/candidates` uses config date tolerance (assert 5-day window, 6-day excluded).
-- [ ] `DELETE /receipts/<id>` on linked → 409 `HAS_DEPENDENCIES`; with `force=true` unlinks then deletes.
-- [ ] `confirm` sets `unlinked` + `confirmed_at`.
+- [x] Migration: fresh DB and legacy DB (with linked `transactions.receipt_id`) both reach correct `status` and `receipt_links` rows; `user_version` stamped. *(`test_migrations_receipt_links.py`)*
+- [x] `ReceiptLinkService.link`: happy path; receipt already linked → 409; transaction already linked → 409; deleted transaction → 404; mirror column set.
+- [x] `unlink_receipt` / `unlink_transaction`: status returns to `unlinked`, mirror nulled.
+- [x] ~~Transaction soft-delete releases receipt.~~ Superseded by the design rule "deleting a transaction leaves its receipt linked" (§13); covered by `test_soft_delete_keeps_receipt_linked`.
+- [x] `GET /receipts` filters, pagination, invalid status → 400 with `field='status'`.
+- [x] `GET /receipts/<id>/candidates` uses config date tolerance (assert 5-day window, 6-day excluded).
+- [x] `DELETE /receipts/<id>` on linked → 409 `HAS_DEPENDENCIES`; with `force=true` unlinks then deletes.
+- [x] `confirm` sets `unlinked` + `confirmed_at`.
 
-Frontend
+Frontend — *no frontend test setup exists yet (no test runner, no `*.test.*` files). Setting one up is a prerequisite.*
 - [ ] `ReceiptListTabs` renders server receipts; selecting hydrates detail panel.
 - [ ] `unlinked` receipt has enabled inputs and candidate list; `linked` is read-only with Unlink.
 - [ ] Link flow calls `linkReceipt` not `updateTransaction`.
 - [ ] Nav badge count updates after link.
 
 ### 13. Acceptance criteria
+
+*Manual checks — run once `feature/frontend-receipt-lifecycle` is merged.*
 
 - [ ] Upload receipts, Save one without linking, refresh browser → receipt appears under **Unlinked**.
 - [ ] Upload receipts, navigate away mid-session without Saving → receipts appear under **Unlinked** (as `pending`).
@@ -175,6 +192,8 @@ Frontend
 - child-inherits-parent-receipt display resolution — split project
 
 ## Undo Delete Transaction
+
+**Status:** not started — blocked on adding an `action` slot to the Toast component (`ToastContext.jsx` has none yet). Backend restore/cascade already exists.
 
 When we add an action slot to our Toast implementation we can add undo delete functionality to the front end. The undo path is straightforward — each deleted_id needs a restore call, and the cascade-restore in the backend handles children automatically:
 
@@ -211,18 +230,18 @@ addToast({
 - [ ] **`Receipt` dataclass vs `receipts` table** — dataclass is a pipeline working object, not a row model: field name mismatches (`extracted_text` ↔ `raw_text`), type mismatches (`confidence` float ↔ INTEGER 0–3), DB columns with no dataclass counterpart (`metadata`, `created_at`, `updated_at`, and now `status`, `confirmed_at`). Split into `ReceiptPipelineState` + `ReceiptRecord`, or adopt a single `row_to_model` path.
 - [ ] **`Transaction.receipt_id` is a derived mirror** — maintained by `ReceiptLinkService` from `receipt_links`. Add docstring note now; drop the column (and rewrite the `export` view + hierarchy joins) when split-receipts work lands.
 - [ ] **`validate_receipt_update` ↔ `ReceiptRepository.update` parameter agreement** — currently enforced only by `TypeError` on unknown kwargs plus one route test. Add an explicit shared field list or agreement test (same pattern as `TRANSACTION_UPDATABLE_FIELDS`).
-- [ ] **Frontend/backend `ErrorCode` agreement** — mirror maintained by hand; was missing `CONFLICT`, `UNSUPPORTED_FILE_TYPE`, `INSUFFICIENT_CAPACITY`. Add a test that diffs `apiErrors.js` against `errors.py`, or generate one from the other.
+- [ ] **Frontend/backend `ErrorCode` agreement** — mirror maintained by hand; was missing `CONFLICT`, `UNSUPPORTED_FILE_TYPE`, `INSUFFICIENT_CAPACITY`. Add a test that diffs `apiErrors.js` against `errors.py`, or generate one from the other. — *The three codes were added by hand; the agreement test is still missing.*
 
 ### Small code-quality fixes
 
-- [ ] **Cast `MAX_WORKERS` and `GEMINI_MAX_CONCURRENCY` with `int()`** in `create_app` — currently `str` when set via env, `int` when defaulted; `ThreadPoolExecutor(max_workers="4")` will raise.
-- [ ] **Remove/gate the `url_map` `print()` loop in `create_app`** — noisy in tests; should be `logger.debug` behind a flag.
-- [ ] **sqlite3 datetime adapter deprecation** — `find_matching_transactions` (and anywhere else) binds `datetime` objects relying on the default adapter, deprecated in 3.12. Normalise to ISO strings before binding (pattern: `ReceiptRepository._to_date_str`).
+- [x] **Cast `MAX_WORKERS` and `GEMINI_MAX_CONCURRENCY` with `int()`** in `create_app` — currently `str` when set via env, `int` when defaulted; `ThreadPoolExecutor(max_workers="4")` will raise. *(typed in `src/config.py`; the `>= 1` check is still open — see #17)*
+- [x] **Remove/gate the `url_map` `print()` loop in `create_app`** — noisy in tests; should be `logger.debug` behind a flag. *(now `logger.debug`)*
+- [ ] **sqlite3 datetime adapter deprecation** — `find_matching_transactions` (and anywhere else) binds `datetime` objects relying on the default adapter, deprecated in 3.12. Normalise to ISO strings before binding (pattern: `ReceiptRepository._to_date_str`). — *Fixed for `/receipts/<id>/candidates`; `POST /transactions/search` still passes the `parse_date` result straight through. Normalise inside the repository so every caller is covered.*
 - [ ] **Migrations module docstring** — note that `INDEXES` may reference columns introduced by `MIGRATIONS` and are applied after all migrations, never in between (bit us in the legacy-fixture test setup).
 
 ### Documentation updates
 
-- [ ] **Revise split-transaction design notes (receipt handling)** — do *not* copy `receipt_id` to children. Children inherit the parent's receipt for display via `source_transaction_id` (resolution: own link → parent link → none); parent keeps its link when superseded. Affects `export` view, `find_matching_transactions`, transaction formatters. If one-receipt-many-transactions is later preferred: drop `uq_receipt_links_receipt_id` index (one-line migration, no table rebuild) and extend `VALID_LINK_SOURCES`.
+- [x] **Revise split-transaction design notes (receipt handling)** *(see "Receipt handling (revised)" under Split Transaction)* — do *not* copy `receipt_id` to children. Children inherit the parent's receipt for display via `source_transaction_id` (resolution: own link → parent link → none); parent keeps its link when superseded. Affects `export` view, `find_matching_transactions`, transaction formatters. If one-receipt-many-transactions is later preferred: drop `uq_receipt_links_receipt_id` index (one-line migration, no table rebuild) and extend `VALID_LINK_SOURCES`.
 
 ## Phase 2 — match both directions
 
@@ -246,6 +265,8 @@ addToast({
 - [ ] "Find matches" button on the Unlinked tab (runs `POST /receipts/match` with no transaction filter).
 
 # Split Transaction — Implementation Notes
+
+**Status:** not started. Only scaffolding exists: `SOURCE_SPLIT` in `database/errors.py`, and `SPLIT_LOCKED_FIELDS` in `repositories/transactions.py` (defined, not yet enforced in `update_transaction`). `delete_transaction` already rejects split children.
 
 ## Overview
 
@@ -456,7 +477,7 @@ Error responses:
 - [ ] Reject deleting a split child via `bulk_delete_transactions`.
 - [ ] `update_transaction` on a split child: allow `party_id`, reject `amount`.
 - [ ] Verify aggregates (sum, count, charts) count children but not the superseded parent.
-- [ ] Receipt copied from parent to children on split.
+- [ ] Receipt is **not** copied to children on split; a child with no link of its own displays the parent's receipt (resolution: own link → parent link → none). *(was "Receipt copied from parent to children", which contradicts the revised receipt handling above)*
 - [ ] Receipt survives unsplit on parent.
 - [ ] Generate cash from a transaction, then split it → reject (depth limit on the cash lodgement) or → reject the split (parent has generated children and cascading superseded + cascade would conflict). Decide which guard fires first and test it.
 
@@ -472,12 +493,15 @@ immediately with `database is locked`, causing intermittent per-receipt
 failures that scale with batch size and `GEMINI_MAX_CONCURRENCY`.
 
 ### Tasks
-- [ ] Set `PRAGMA busy_timeout = 5000` in the connection factory
+- [x] Set `PRAGMA busy_timeout = 5000` in the connection factory
       (`database/connection.py` / repository base), so it applies to
       every connection, including the connection-per-save path.
+      *(every connection opens with `sqlite3.connect(..., timeout=10.0)`,
+      which sets the busy timeout; `schema.py` also sets 5000 at init)*
 - [ ] Enable `PRAGMA journal_mode = WAL` once at startup (migrations or
       app init). Note: WAL is persistent per database file; document
-      this in the backend README.
+      this in the backend README. — *WAL enabled in `connection.py` and
+      `schema.py`; README note still missing.*
 - [ ] Add a regression test: batch of ~10 receipts with concurrency 10
       against a temp DB, assert zero `database is locked` failures.
 
@@ -486,7 +510,7 @@ Large multimodal batches at max concurrency complete with no
 lock-related receipt failures.
 
 ## Fence temp-file cleanup against active receipt batches
-**Priority:** Medium · **Area:** backend/scheduler · **Size:** M
+**Priority:** Medium · **Area:** backend/scheduler · **Size:** M · **Status:** not started (`scheduler.py` still purely age-based)
 
 ### Context
 `api/scheduler.py` runs hourly cleanup of stale temp files. A large
@@ -517,7 +541,9 @@ runs are still eventually removed.
 Simplest robust shape: one subdirectory per batch
 (`tmp/batch_<uuid>/`), registered at creation, deleted by the
 processor itself on completion — cleanup job then only handles
-orphaned batch dirs older than the fallback threshold.# Receipt icon in transactions table
+orphaned batch dirs older than the fallback threshold.
+
+# Receipt icon in transactions table — ✅ DONE
 
 ## Summary
 
@@ -533,7 +559,7 @@ Interactions:
 
 ## Status
 
-Status: 4 of 5 commits landed, one bug fix applied mid-stream.
+Status: all 5 commits are on `main` (Commit 5 verified 2026-12-05). Kept for the design-decision record.
 
 ### Completed
 - [x] **Commit 1** — feat(transactions): add receipt API wrappers
@@ -552,8 +578,7 @@ Status: 4 of 5 commits landed, one bug fix applied mid-stream.
 
 **Bug fix (receipts):** `process_receipt_images()` in `api/routes/receipts.py` was called with `yield_pages=True`, returning a generator where a list was expected (caused `len()` to fail). Fixed by removing `yield_pages=True` from `process_receipt_images()` and the `/process` endpoint (loader defaults to returning a list). This exposed a pre-existing untested failure in the single-upload endpoint.
 
-### Remaining
-- [ ] **Commit 5** — feat(transactions): reflect receipt link changes in state
+- [x] **Commit 5** — feat(transactions): reflect receipt link changes in state
 	- Add `handleReceiptChange` handler in `CategorizeTransactions.jsx` that patches a single transaction in the local transactions array using the updated transaction returned by link/unlink endpoints.
 	- Thread handler down: `CategorizeTransactions` → `TransactionTable` (new prop) → `TransactionRow` (`onReceiptChange` already accepted).
 	- Goal: icon flips colour immediately on link/unlink without a full page refetch.
@@ -568,9 +593,9 @@ Status: 4 of 5 commits landed, one bug fix applied mid-stream.
 - Backend required no changes for the feature — endpoints already existed.
 # Tailwind CSS Migration — Progress Note
 
-# Tailwind CSS Migration — Progress Note
+**Branch:** `feature/tailwind-css` — merged in #9. Remaining work below should go on new branches.
 
-**Branch:** `feature/tailwind-css` (worktree: `wt-tailwind-css`)
+**Status (2026-12-05):** feature pages done. Open: `ProcessReceipts.css` deletion, shared components still on their own CSS, `EditNodeModal` still on `Modal.css`, `<Modal>` extraction, token sweep, `SCROLLBAR` consolidation.
 
 ## Context
 
@@ -618,13 +643,13 @@ Migrating the frontend from individual CSS files to Tailwind CSS v4:
 ### transactions feature
 - [x] `CategorizeTransactions` — migrated + CSS deleted.
 - [x] `TransactionTable` + `TransactionRow` — both migrated, both CSS files deleted. Zebra-beats-selection specificity bug fixed. All `!important` eliminated. Party-cell flex restructured.
-- [x] `BulkEditModal` — migrated. **Needs correction** to use `M.*` constants (my initial migration used BulkEditModal.css values, but RemapPartyModal.css was winning at runtime — see modal notes). **CSS deletion GATED** on grep for generic class consumers.
+- [x] `BulkEditModal` — migrated, now on `M.*` constants, `BulkEditModal.css` deleted.
 - [x] `CreateCategoryModal` — fully migrated (both its own CSS + Modal.css). Uses `M.*` + own form consts.
 - [x] `RemapPartyModal` — migrated + CSS deleted. Source of the `overflow: hidden` ImagePreview was fighting. Design promoted to canonical `modalClasses.js`.
 - [x] `RemapPartyPrompt` — migrated + CSS deleted. All 9 colours exact Tailwind. Standalone (not a `modalClasses.js` consumer).
 - [x] `ReceiptViewModal` — migrated + CSS deleted.
 - [x] `ReceiptUploadModal` — migrated + CSS deleted.
-- [?] `FilterBar` — migrated, but **may be dead code**. `CategorizeTransactions` doesn't import it; `TransactionTable` has its own inline filter row. Grep `FilterBar` — if orphaned, delete component instead.
+- [x] `FilterBar` — was dead code; deleted.
 
 ## Done — Bugs found & fixed
 
@@ -645,7 +670,8 @@ Migrating the frontend from individual CSS files to Tailwind CSS v4:
 | File | Blocker |
 |---|---|
 | `ProcessReceipts.css` | `.radio-row`/`.radio-option`/`.checkbox-option` may be consumed by child components (GenerateCashFromReceiptModal, etc.). Grep before deleting. |
-| `BulkEditModal.css` | Generic `.modal-overlay`/`.modal-content`/etc. may be consumed by other modals. Grep before deleting. Likely safe now that `modalClasses.js` + per-modal migrations cover the same classes. |
+| `styles/Modal.css` | Still imported by `EditNodeModal.jsx` and `App.css`. Migrate `EditNodeModal` to `M.*`, then delete. |
+| Shared component CSS | `Button`, `Checkbox`, `ChipInput`, `ConfirmDialog`, `Dropdown`, `DropdownWithCreate`, `EditableText`, `FormField`, `Pagination`, `TextInput`, `Toast`; hierarchy `BreadcrumbNav`, `ChildrenTable`, `NodeStats`. See "Next — shared components". |
 
 ## Next — shared components (next PR)
 
@@ -663,13 +689,14 @@ Priority order based on blast radius and what's currently broken:
 | `Checkbox` | P3 | Used widely — but may already be unstyled / headless. Confirm. |
 | `FormField`, `TextInput`, `NumberInput`, `ChipInput` | P3 | Format-editor field components. |
 | `Thumbnail` | P3 | Used by SelectableReceiptTable. |
-| Remaining modals: `GenerateCashModal`, `CreateCashTransactionModal`, `GenerateCashFromReceiptModal` | P2 | Swap `import '@/styles/Modal.css'` → `import * as M from '@/styles/modalClasses'`. Mechanical — follow the consumer migration guide in the RemapPartyModal notes. |
+| ~~Remaining modals: `GenerateCashModal`, `CreateCashTransactionModal`, `GenerateCashFromReceiptModal`~~ | ✅ | Done — none import `Modal.css` any more. Only `EditNodeModal` (hierarchy) is left; see table above. |
 
 ### Also pending
 - [~] `DeleteFormatDialog` `<ul>` + body spacing — deferred until `ConfirmDialog` migrated.
-- [ ] Correct `BulkEditModal.jsx` to use `M.*` constants (diff provided in RemapPartyModal session).
-- [ ] Delete `ProcessReceipts.css` and `BulkEditModal.css` once greps pass.
-- [ ] Verify `FilterBar` is still imported; if not, delete the component.
+- [x] Correct `BulkEditModal.jsx` to use `M.*` constants (diff provided in RemapPartyModal session).
+- [ ] Delete `ProcessReceipts.css` and `BulkEditModal.css` once greps pass. — *`BulkEditModal.css` deleted ✔; `ProcessReceipts.css` remains.*
+- [x] Verify `FilterBar` is still imported; if not, delete the component. *(deleted)*
+- [ ] Delete stray `features/receipts/GenerateCaseFromReceiptModal_old.jsx` (superseded by `GenerateCashFromReceiptModal.jsx`; check nothing imports it).
 
 ## Token sweep (do alongside or after shared components)
 
@@ -748,8 +775,8 @@ These are deliberate decisions deferred to avoid blocking leaf migrations. Resol
 
 ### Modal system
 - **`modalClasses.js` is the single source of truth** for modal chrome. Derived from RemapPartyModal.css (the design that was actually winning at runtime for both it and BulkEditModal).
-- **BulkEditModal needs correcting** to use `M.*` constants (diff provided).
-- **Remaining modals** (`GenerateCashModal`, `CreateCashTransactionModal`, `GenerateCashFromReceiptModal`) need mechanical `Modal.css` → `M.*` swap.
+- ~~**BulkEditModal needs correcting** to use `M.*` constants~~ — done.
+- ~~**Remaining modals** need mechanical `Modal.css` → `M.*` swap~~ — done, except `EditNodeModal`.
 - **`<Modal>` component extraction** would collapse five implementations into one with size variants and is the natural next step after the mechanical swaps. Also resolves the deferred `ConfirmDialog`.
 
 ### Scrollbar styling
@@ -762,7 +789,7 @@ These are deliberate decisions deferred to avoid blocking leaf migrations. Resol
 - Now largely resolved, but assume any "class used in JSX with no local rule" was being fed by another feature's stylesheet. The `DropdownWithCreate` select styling (P0) is the last confirmed case.
 
 ### Vite template residue
-- `#646cff` (Vite purple) appears in FilterBar. If FilterBar is dead, this disappears. Otherwise replace with `--color-primary`.
+- ~~`#646cff` (Vite purple) appears in FilterBar.~~ Gone with FilterBar.
 - Grep `#1a1a1a`, `#213547`, `rgba(255,255,255,0.87)`, `#646cff` across remaining unmigrated CSS to catch more dark-mode-first files.
 
 ### Generic class-name collisions
@@ -770,12 +797,21 @@ These are deliberate decisions deferred to avoid blocking leaf migrations. Resol
 - Worth grepping for other generic names still live in unmigrated CSS: `.date-cell`, `.party-cell`, `.actions-cell`, `.table-header`, `.btn-remove`, `.empty-state`.
 
 # Test drift
-- TestDataFactory.create_upload was inserting only filename, so any API test touching transactions has been failing against the current schema since original_filename/file_type were made NOT NULL. Worth a quick pytest tests/test_api -x after this fix to see what else in that suite is stale before we rely on it for the service tests — I'd rather know now than debug schema drift disguised as link-service bugs.
-- Single schema-build entry point in src/database/ — e.g. build_schema(db_path) that runs initialize_schema + migrate, called by both connection.init_app() and tests. Then "schema without migrations" becomes impossible to construct by accident.
+- [x] TestDataFactory.create_upload was inserting only filename, so any API test touching transactions has been failing against the current schema since original_filename/file_type were made NOT NULL. *(fixed; full backend suite green: 2320 passed / 39 xfailed on 2026-12-05)*
+- [ ] Single schema-build entry point in src/database/ — e.g. build_schema(db_path) that runs initialize_schema + migrate, called by both connection.init_app() and tests. Then "schema without migrations" becomes impossible to construct by accident.
 
 # Async processor
+- `GEMINI_MAX_CONCURRENCY=0` deadlock — tracked as #17.
 - `self.max_concurrency = int(max_concurrency or cfg.get("GEMINI_MAX_CONCURRENCY") or DEFAULT_MAX_CONCURRENCY)` — the `int()` here papers over the un-cast env var we backlogged, but `GEMINI_MAX_CONCURRENCY="0"` would be falsy-after-int… actually `"0"` is truthy as a string, then `int("0")` → `Semaphore(0)` deadlocks until stream timeout. Degenerate config, but the config validator from our earlier work is the natural home for a `>= 1` check on it.
 - The worker thread runs `ReceiptRepository()` under `self.app.app_context()` — with the lazy `db` property this resolves the right manager per test. Worth confirming the *memory branch* didn't add its own `self.db = get_manager()`-style capture anywhere in `receipt_worker_async`'s dependencies; the test will catch it (writes would go to a previous test's DB and `fetch_one` would miss), which is another reason these tests are worth having.
+
+# Numbered bugs — status
+
+| # | Status |
+|---|---|
+| 1–24, 26, 28–32 | **Open.** Every one with an `xfail` marker was re-confirmed still failing on 2026-12-05. |
+| 25 | **Mostly fixed on unmerged branch** `feature/hide-uploads-without-transactions` (`paginated_response` uses a real `total` when given one). The `limit=0` / no-`total` case (`HAS_MORE_ON_EMPTY_PAGE`) is still open after merging. |
+| 27 | **Fixed** in #21 — strict `FieldValidator.integer()` added. |
 
 # Repository bugs found during the unit-test migration
 
@@ -1246,8 +1282,8 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
 - **Tests:** `tests/test_api/test_utils/test_sse_batch_processor.py` pins
   current behaviour (31 tests), including a `TestProtocolDrift` class that
   asserts each divergence above. Delete the file alongside the class.
-- **Risk:** none to delete — nothing imports it. The only cost is if there's
-  an unmerged branch depending on it, worth checking before removal.
+- **Risk:** none to delete — nothing imports it. Checked 2026-12-05: no
+  branch (local or remote) instantiates `BatchProcessor`.
 
 ## 21. `result_data` can overwrite the SSE event envelope
 - **Where:** `src/api/utils/sse.py`, `SSEEventBuilder.success()`.
@@ -1347,7 +1383,13 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
 - **Risk:** low to fix; the silent-wrong-results behaviour is the worst of the
   three here.
 
-## 25. `paginated_response` infers `has_more` from the page size
+## 25. `paginated_response` infers `has_more` from the page size — mostly fixed on unmerged branch
+> `feature/hide-uploads-without-transactions` already implements the fix below
+> (pops `total` from `extra_data`, computes `has_more = offset + len(items) < total`)
+> and threads a transaction count through the list route. Merge rather than redo.
+> The fallback path (no `total`) is unchanged, so the `limit=0` case and its
+> `HAS_MORE_ON_EMPTY_PAGE` marker remain — guard `limit <= 0` separately.
+
 - **Where:** `src/api/utils/response_helpers.py`, `paginated_response()`.
 - **Symptom:** `'has_more': len(items) == limit`. Two wrong answers fall out:
   1. **False positive on an exactly-full last page.** 100 transactions with
@@ -1400,7 +1442,13 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
 
 # Upload route bugs found while adding tests for `uploads.py` helpers
 
-## 27. `FieldValidator.integer()` doesn't exist — both upload validators always raise
+## 27. ✅ FIXED — `FieldValidator.integer()` doesn't exist — both upload validators always raise
+> Fixed in #21: `integer()` added to `FieldValidator` as a **strict** type check —
+> only real `int`s pass (bools, floats and numeric strings like `"5"` are rejected with
+> `type_error`), then `in_range()`. That settles the edge cases below, and because the
+> type is checked first, #22 can't be reached through this path. If JSON clients ever
+> need to send `"5"`, revisit.
+
 - **Where:** `src/api/utils/validators.py` (`FieldValidator`), called from
   `src/api/routes/uploads.py`, `validate_create_upload()` and
   `validate_update_upload()`.
@@ -1426,8 +1474,8 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
   be rejected, check `isinstance` (excluding `bool`, and requiring
   `float.is_integer()`) before transforming.
 - **Related:** #22 (`in_range` on non-numeric input) and #23 (`in_range`
-  doesn't set `_stopped`). Building `integer()` on `transform` first keeps #22
-  unreachable from this path, but fix all three together.
+  doesn't set `_stopped`). *(As built, the up-front type check keeps #22
+  unreachable from this path.)*
 - **Tests:** `TestValidateCreateUpload` and `TestValidateUpdateUpload` in
   `tests/test_api/test_routes/test_uploads.py` (module path assumed). They
   fail with `AttributeError` until this lands, so fix and tests go in the
@@ -1520,3 +1568,24 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
   adding in the meantime so the change is visible in the diff.
 - **Risk:** low, but check what existing uploads store in `columns` before
   tightening, so the update route doesn't start rejecting round-tripped data.
+
+# Account bugs
+
+## 32. Duplicate account names are accepted
+- **Where:** `src/database/schema.py` (`accounts` table),
+  `src/database/repositories/accounts.py` `add_account()`.
+- **Symptom:** `accounts.account_name` has a plain (non-unique) index, so two
+  accounts can share a name. The statement-upload `AccountSelector` labels
+  accounts by name + type + format, so two same-named accounts of the same
+  type are hard to tell apart and a statement can be imported into the wrong
+  one.
+- **Fix:** decide whether names must be unique (probably yes, maybe
+  case-insensitively). If so, check existing data for duplicates first, then
+  add a migration creating `UNIQUE INDEX ... ON accounts(account_name)` (or
+  `lower(account_name)`), and map the resulting `IntegrityError` to a 409
+  `CONFLICT` in the route. An `INDEX` (not a table constraint) keeps this a
+  one-line migration with no table rebuild.
+- **Test:** `tests/test_database/test_repositories/test_accounts.py::test_duplicate_name_rejected`,
+  already marked `xfail(strict=True)` with reason "No UNIQUE constraint on
+  accounts.account_name yet - backlog". This entry is that backlog item.
+- **Risk:** low, but the migration fails on a DB that already has duplicates.
