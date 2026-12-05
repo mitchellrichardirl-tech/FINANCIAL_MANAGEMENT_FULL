@@ -1158,33 +1158,56 @@ Residual: the "mostly blank with a few numeric-looking entries" case no longer c
 
 # Cash transaction service bugs found while adding tests
 
-## 18. Generated counterparts are missing `source_relationship='generated'`
-- **Where:** `src/services/cash_transactions.py`,
-  `generate_cash_transactions()` — the bulk `executemany` INSERT.
-- **Symptom:** the batch insert sets `source_transaction_id` but **not**
-  `source_relationship`, so counterparts land with `source_relationship = NULL`.
-  Every soft-delete rule in `TransactionRepository` keys off that column:
-  - `_live_generated_children()` filters `source_relationship = 'generated'`,
-    so `delete_transaction(source)` reports `cascaded_ids: []` and leaves the
-    cash-side mirror live. The user deletes an ATM withdrawal and the Cash
-    account keeps a phantom +100.00, silently unbalancing the Cash balance.
-  - `bulk_delete_transactions()` has the same blind spot.
-  - `restore_transaction()` only restores children with
-    `deleted_reason='cascade'`, which these never get.
-  The sibling write path `_insert_cash_transaction()` (used by
-  `create_cash_transaction` and `generate_cash_transaction_from_receipt`)
-  *does* pass `'generated'` — so the two paths disagree, and the bulk path is
-  the one the Generate Cash flow actually uses.
-- **Fix:** add the column and a literal `'generated'` to the `executemany`
-  INSERT, matching `_insert_cash_transaction()`. Then decide on a backfill:
-  existing rows with `source_transaction_id IS NOT NULL AND
-  source_relationship IS NULL` are all from this path, so a one-line migration
-  can set them — worth doing, otherwise historic cash rows stay un-cascadeable.
-- **Tests:** `tests/test_services/test_cash_transactions.py`, marker
-  `GENERATED_MISSING_RELATIONSHIP` (2 tests: the column is set; deleting the
-  source cascades).
-- **Risk:** low to fix, and it closes a real data-integrity hole. The cascade
-  machinery and its tests already exist — this path just never opted in.
+## 18. Generated counterparts are missing source_relationship='generated' — DONE
+
+Status: Fixed, migrated, verified. Closed [date].
+
+Root cause: the bulk executemany INSERT in generate_cash_transactions()
+set source_transaction_id but not source_relationship, so counterparts
+landed with NULL and were invisible to the soft-delete cascade and restore
+rules in TransactionRepository.
+
+What changed:
+- src/services/cash_transactions.py: the bulk INSERT now writes
+  source_relationship, using the SOURCE_GENERATED constant the repository
+  filters on. _insert_cash_transaction() uses the same constant instead of
+  a literal, so the two write paths can't drift apart again.
+- src/database/migrations.py: new versioned migration
+  transactions.backfill_generated_relationship (two statements, one
+  transaction):
+    1. Marks legacy counterparts 'generated'. Scoped to Cash-account rows
+       in 'generated' uploads, not just source_transaction_id IS NOT NULL.
+    2. Applies the cascade those rows missed: live counterparts whose
+       source was already user-deleted are soft-deleted with
+       deleted_reason='cascade' and the parent's deleted_at, so restoring
+       the parent restores them.
+- tests/test_services/test_cash_transactions.py:
+    - Removed the GENERATED_MISSING_RELATIONSHIP xfail marker; both tests
+      now pass as normal tests.
+    - Added a restore round-trip test (delete source, restore source,
+      counterpart comes back).
+    - Added TestBackfillGeneratedRelationship (7 tests) covering the
+      migration: marking, cascade, restore, hand-deleted rows keep reason
+      'user', rows outside the cash path untouched, idempotence.
+
+Data notes:
+- Pre-flight check found one row outside the migration's scope:
+  transaction 2887 (+150.00 cash mirror of 1391, sitting in upload 2
+  rather than a 'generated' upload). Corrected by hand: [what you did,
+  e.g. set source_relationship='generated']. It was the only linked row
+  in that upload. How it got there is [unknown / explanation].
+- Pre-flight check for live counterparts under parents deleted for a
+  reason other than 'user' (including NULL): [result].
+- Statement 2 of the migration may have removed phantom Cash entries for
+  sources deleted before this fix. [N rows affected / none observed.]
+
+Verification: full suite green; migration applied cleanly on app restart.
+
+Related, still open:
+- SOFT_DELETE_IGNORED (same test file, 2 xfail tests):
+  generate_cash_transactions() ignores deleted_at on both the source and
+  existing counterparts, so deleted sources can be mirrored and deleted
+  counterparts block regeneration.
 
 ## 19. `generate_cash_transactions()` ignores soft deletes entirely
 - **Where:** `src/services/cash_transactions.py`,
