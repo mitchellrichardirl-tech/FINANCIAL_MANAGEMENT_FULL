@@ -128,6 +128,17 @@ class FieldValidator:
     def is_valid(self) -> bool:
         return len(self.errors) == 0
 
+    def integer(self, min_val: Optional[int] = None, max_val: Optional[int] = None) -> 'FieldValidator':
+        """Validate value is an integer (bools rejected), optionally bounded."""
+        if self._stopped:
+            return self
+        if isinstance(self.value, bool) or not isinstance(self.value, int):
+            self.errors.append(ValidationError(
+                self.field_name, f"{self.field_name} must be an integer", "type_error"))
+            self._stopped = True
+            return self
+        return self.in_range(min_val, max_val)
+
     def get_result(self) -> ValidationResult:
         if self.errors:
             return ValidationResult.failure(

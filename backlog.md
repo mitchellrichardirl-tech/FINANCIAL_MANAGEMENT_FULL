@@ -776,3 +776,747 @@ These are deliberate decisions deferred to avoid blocking leaf migrations. Resol
 # Async processor
 - `self.max_concurrency = int(max_concurrency or cfg.get("GEMINI_MAX_CONCURRENCY") or DEFAULT_MAX_CONCURRENCY)` — the `int()` here papers over the un-cast env var we backlogged, but `GEMINI_MAX_CONCURRENCY="0"` would be falsy-after-int… actually `"0"` is truthy as a string, then `int("0")` → `Semaphore(0)` deadlocks until stream timeout. Degenerate config, but the config validator from our earlier work is the natural home for a `>= 1` check on it.
 - The worker thread runs `ReceiptRepository()` under `self.app.app_context()` — with the lazy `db` property this resolves the right manager per test. Worth confirming the *memory branch* didn't add its own `self.db = get_manager()`-style capture anywhere in `receipt_worker_async`'s dependencies; the test will catch it (writes would go to a previous test's DB and `fetch_one` would miss), which is another reason these tests are worth having.
+
+# Repository bugs found during the unit-test migration
+
+Found while moving `backend/tests/test_database/test_repositories/` onto the
+shared DB fixtures in `backend/tests/conftest.py`. Each one has a test already
+written and marked `xfail(strict=True)` with a matching reason string, so the
+test flips from xfail to a hard failure the moment the bug is fixed — remove
+the marker in the same commit as the fix.
+
+Source was left untouched; these are the fixes, not the diagnoses.
+
+## 1. `list()` never re-raises — silently returns `None`
+- **Where:** `src/database/repositories/receipts.py`, `ReceiptRepository.list()`.
+- **Symptom:** the `except` block ends after `logger.error(...)`, so any DB
+  failure returns `None` instead of raising. Callers do
+  `rows, total = repo.list(...)` and get `TypeError: cannot unpack
+  non-sequence NoneType` instead of a clean `DatabaseError`.
+- **Fix:** add `raise DatabaseError(f"Failed to list receipts: {e}") from e`
+  to match every other method on the class.
+- **Test:** `test_receipts.py::TestErrorWrapping::test_list_failure_surfaces_as_database_error`.
+- **Risk:** low. One line. The Unlinked-receipts route is the only caller.
+
+## 2. `delete_party()` guard disagrees with the FK constraint
+- **Where:** `src/database/repositories/categories.py`, `delete_party()`.
+- **Symptom:** the pre-delete count filters on `deleted_at IS NULL`, so a party
+  whose transactions are *all* soft-deleted passes the guard, then fails on
+  `ON DELETE RESTRICT` and surfaces as a generic
+  `DatabaseError: Failed to delete party: FOREIGN KEY constraint failed`
+  rather than the intended "has N associated transaction(s)" message.
+- **Fix:** decide the intended rule first, then make guard and schema agree:
+  - (a) soft-deleted transactions *should* block deletion → drop
+    `AND deleted_at IS NULL` from the count query, and the user gets the clear
+    message; or
+  - (b) they *shouldn't* → the rows have to be hard-deleted or re-pointed
+    inside the same transaction before the `DELETE`, since the FK counts them
+    regardless of `deleted_at`.
+  (a) is the smaller change and is consistent with `delete_category` /
+  `delete_sub_category` / `delete_type`, which all count children unfiltered.
+- **Test:** `test_categories.py::TestDeleteParty::test_soft_deleted_transactions_do_not_block_delete`
+  (currently asserts (b); flip the assertion if (a) is chosen).
+- **Risk:** low, but it's a product decision, not just a code fix.
+
+## 3–5. Three dead-and-broken methods on `TransactionRepository`
+All three raise on *every* call. None has a caller anywhere in `src/` — the
+listing route uses `get_transactions_with_hierarchy()` and the upload route
+uses the DataFrame variant — which is why this has gone unnoticed.
+
+**Decide delete-vs-fix before doing the work.** If they're genuinely dead,
+deleting them (plus their tests and xfail markers) is the better outcome;
+fixing unused code just creates more surface to maintain. Noted individually
+below in case any is wanted.
+
+### 3. `get_transactions()` / `get_transaction_by_id()` — model mismatch
+- **Where:** `src/database/repositories/transactions.py`.
+- **Symptom:** both `SELECT` `account_name`, `related_party_name` and
+  `receipt_filename`, then do `Transaction(**dict(row))`. The dataclass has no
+  such fields → `TypeError: unexpected keyword argument 'account_name'`, wrapped
+  as `DatabaseError`. Only the empty-result path works.
+- **Fix:** either drop the three joined columns from the projection, or add
+  them to `Transaction` as non-persisted display fields. Note this is the same
+  dataclass-vs-table drift already recorded at the top of this file for
+  `Receipt` — worth solving once, in the same style, for both.
+- **Tests:** `test_transactions.py`, marker `MODEL_MISMATCH` (7 tests).
+
+### 4. `find_receipt_match_candidates()` — unfinished SQL
+- **Where:** `src/database/repositories/transactions.py`.
+- **Symptom:** `base_query` starts with a literal `...` where the column list
+  should be, so every call raises `sqlite3.OperationalError: near ".": syntax
+  error`. Looks like an interrupted edit that was never completed.
+- **Fix:** restore the projection (the `t.*` + accounts/parties/receipts joins
+  used by `get_transactions()`). Same model-mismatch caveat as #3 applies —
+  it also builds `Transaction(**dict(row))`, so it needs #3 resolved to
+  actually work end-to-end.
+- **Tests:** `test_transactions.py`, marker `BROKEN_SQL` (7 tests).
+- **Note:** `find_matching_transactions()` is the live, working equivalent and
+  is a superset of this method's behaviour. Deleting this one and pointing any
+  future caller at that is probably the right call.
+
+### 5. `bulk_add_transactions_from_objects()` — `lastrowid` after `executemany()`
+- **Where:** `src/database/repositories/transactions.py`.
+- **Symptom:** derives the inserted IDs from `cursor.lastrowid` after
+  `executemany()`. That is `None` on Python 3.12+, so it raises
+  `TypeError: unsupported operand type(s) for -: 'NoneType' and 'int'` and the
+  whole batch rolls back. The project requires `>=3.11`, so this is live
+  breakage on any current interpreter.
+- **Fix:** stop inferring contiguous ID ranges. Either `RETURNING id` with
+  `executemany` (SQLite 3.35+ / Python 3.10+ supports `RETURNING`, but not
+  reliably via `executemany` — verify), or loop `execute()` and collect each
+  `lastrowid`, or re-`SELECT` by a batch marker. The sibling
+  `bulk_add_transactions()` (DataFrame) infers from `MAX(id)` instead — also
+  unsafe under concurrent inserts, per its own docstring note. Worth fixing
+  both with one approach.
+- **Tests:** `test_transactions.py`, marker `LASTROWID_AFTER_EXECUTEMANY` (1 test).
+- **Risk:** the DataFrame variant *is* live (upload route), so if you touch the
+  shared ID-inference approach, `tests/test_api` upload paths need a re-run.
+
+## 6. Related, not a bug: `bulk_add_transactions()` date parsing
+- **Where:** `src/database/repositories/transactions.py`, DataFrame variant.
+- **Symptom:** `pd.to_datetime(...)` with no `format`/`dayfirst` emits
+  `UserWarning: Parsing dates in %d/%m/%Y format when dayfirst=False ... was
+  specified` for UK/IE-style dates. It currently parses them correctly by
+  inference, but inference is per-column and can silently flip on an ambiguous
+  batch (e.g. a file where every day ≤ 12).
+- **Fix:** pass the format explicitly. The statement config already carries
+  `date_format` per bank — thread it through rather than guessing.
+- **Risk:** medium if left alone — a silent `05/06` month/day swap is the kind
+  of bug that only shows up in reports months later.
+
+## 7. `StatementFormatRepository` not-found inconsistency (no test marker)
+Not a bug — no test is xfailed for this — but it surfaced while writing
+`test_statement_format.py` and is cheap to tidy.
+
+- **Where:** `src/database/repositories/statement_format.py`.
+- **Symptom:** the class docstring claims "Not-found is signaled by returning
+  None (reads) or False (deletes), matching the `AccountRepository`
+  convention", but `get_format_by_id()` raises `RecordNotFound` instead. Worse,
+  `update_format(id)` with *no* fields delegates to `get_format_by_id()` and so
+  raises, while `update_format(id, bank_name=...)` returns `None` for the same
+  missing ID.
+- **Fix:** pick one convention per operation and make the docstring match.
+  `RecordNotFound` is arguably the better behaviour (it maps cleanly to a 404
+  and can't be ignored), in which case the other repositories are the ones out
+  of step — but at minimum the two `update_format` paths should agree.
+- **Tests:** `test_statement_format.py::TestGetFormatById` and
+  `TestUpdateFormat::test_no_fields_on_missing_format_raises_not_found` pin
+  current behaviour, so they'll fail loudly if it changes. Update them with
+  the fix.
+
+# Statement pipeline bugs found while adding tests for `statements/base.py`
+
+## 8. A statement with zero surviving rows crashes the pipeline
+- **Where:** `src/statements/base.py`, `StatementProcessor._categorize()`.
+- **Symptom:** if every row is removed by `exclude_patterns`, or every row is
+  dropped for an unparseable date, `_categorize()` is still called with an
+  empty frame. `pd.DataFrame([])` has no columns, so
+  `df[['cleaned_description', 'party_id', 'confidence']] = ...` raises
+  `ValueError: Columns must be same length as key`. The user sees a 500 rather
+  than "0 transactions imported".
+  The real `TransactionCategorizer.categorize()` also raises
+  `ValueError("No transactions data provided")` on an empty list, so the live
+  path fails slightly earlier but just as hard.
+- **Repro:** a statement containing only rows matching an exclude pattern
+  (e.g. an AIB export with nothing but an OPENING BALANCE line), or a file
+  where the date column is entirely blank.
+- **Fix:** short-circuit in `_categorize()` when `df.empty` — assign the three
+  columns as empty/NA and return — then let `_finalize_columns()` produce a
+  correctly-shaped empty DataFrame. Worth also deciding whether "file parsed
+  but produced 0 transactions" should be a `ProcessingWarning` so the user
+  isn't left wondering why nothing imported.
+- **Tests:** `tests/test_statements/test_base.py`, marker
+  `EMPTY_AFTER_FILTERING` (2 tests).
+- **Risk:** low to fix, and it's a plausible real-world file.
+
+## 9. Date fallbacks can return timezone-aware timestamps
+- **Where:** `src/statements/base.py`, `_attempt_date_parse()`.
+- **Symptom:** the `ISO8601` and `%Y-%m-%dT%H:%M:%S%z` candidates preserve the
+  UTC offset, so `transaction_date` comes back tz-aware
+  (`Timestamp('2022-10-13 01:02:03+0000', tz='UTC')`) while every other
+  candidate yields tz-naive values. Those then go into a SQLite `TEXT` column
+  via `bulk_add_transactions`, so the stored string gains a `+00:00` suffix for
+  some files and not others — which breaks `transaction_date >= ?` range
+  filters comparing against plain `YYYY-MM-DD`.
+- **Fix:** normalise at the end of `_attempt_date_parse()` — if the result is
+  tz-aware, convert to UTC and drop the tz, or `.dt.date` it, since the rest of
+  the system only ever uses the date part.
+- **Test:** `test_base.py::TestDateParsing::test_falls_back_when_configured_format_is_wrong`
+  currently asserts the tz-aware value, i.e. it documents present behaviour.
+  Update it with the fix.
+- **Risk:** low to fix; silently wrong query results if left.
+
+## 10. `amount_column=''` passes validation, then dies on `KeyError: ''`
+- **Where:** `src/statements/base.py`, `StatementConfig.__post_init__` and
+  `StatementConfig.required_columns`.
+- **Symptom:** the two branches of the amount check disagree. The split-column
+  branch uses truthiness (`amt.credit_column and amt.debit_column`), but the
+  single-column branch uses `amt.amount_column is not None`. So an empty
+  string satisfies `has_single` and the config is accepted.
+  It then fails open all the way down:
+  - `required_columns` filters on `if c` and silently drops the blank name, so
+    the column list is `['Date', 'Description']`;
+  - `_validate_required_columns` therefore finds nothing missing and passes;
+  - `_parse_single_amount` does `df['']` and the import dies on a bare
+    `KeyError: ''` with no context about which config is at fault.
+  A config with a blank amount column is always a configuration error — it
+  should never reach the parser.
+- **How it gets in:** `StatementConfig.from_dict()` is how user-defined formats
+  are loaded from `statement_formats.config_json`, so any UI or API path that
+  submits an empty string for the amount column persists a permanently broken
+  format that only fails at import time.
+- **Fix:** make both branches use the same test. Simplest is
+  `has_single = bool(amt.amount_column)`, which makes `''` behave like `None`
+  and raises the existing "must specify either credit_column/debit_column or
+  amount_column" message at construction. Worth doing the same for
+  `credit_indicator_column` and for `description_column` /
+  `date_config.column`, which have the same blank-name hazard and no
+  validation at all today.
+- **Tests:** `tests/test_statements/test_base.py`, marker
+  `BLANK_AMOUNT_COLUMN_ACCEPTED` (2 tests) — one asserts construction should
+  raise, one asserts the import shouldn't die on a raw `KeyError`.
+- **Risk:** low. Validation-only change. Check no builtin config in
+  `configs/` relies on a falsy column name first (none do today).
+
+## 11. Credit/debit indicator matching is case- and whitespace-sensitive
+- **Where:** `src/statements/base.py`, `_parse_single_amount()`.
+- **Symptom:** the indicator is compared with a bare `==`:
+  `df[cfg.credit_indicator_column] == cfg.credit_indicator_value`.
+  Any row whose indicator doesn't match exactly is treated as a **debit**, and
+  with the default `debit_is_negative=True` its amount is multiplied by `-1`.
+  So a file using `cr`/`dr` instead of `CR`/`DR`, or one with padded values
+  like `' CR '` (common in fixed-width exports converted to CSV), silently
+  flips the sign of every credit. No error, no warning — salary lands as a
+  -2000.00 expense and every report is wrong.
+- **Why it's worse than it looks:** the failure is silent and plausible-looking.
+  Unlike a missing column, nothing in the pipeline flags it, and the numbers
+  are only obviously wrong if someone reconciles against the bank.
+- **Fix:** normalise both sides before comparing — strip and casefold, e.g.
+  `df[col].astype(str).str.strip().str.casefold() == str(value).strip().casefold()`.
+  Then consider warning on values that match **neither** the credit indicator
+  nor an expected debit indicator, since "unrecognised indicator" currently
+  falls through to "debit" indistinguishably from a real debit. That would
+  need a `debit_indicator_value` on `AmountConfig` to do properly.
+- **Tests:** `tests/test_statements/test_base.py`, marker
+  `CREDIT_INDICATOR_CASE_SENSITIVE` (2 tests: lowercase `cr`, padded `' CR '`).
+  `test_unrecognised_indicator_treated_as_debit` is left passing and
+  unmarked — it pins the genuine fall-through behaviour, which is a separate
+  decision from the normalisation fix.
+- **Risk:** low to fix, high impact if left. No builtin config in `configs/`
+  currently sets `credit_indicator_column` (AIB uses split columns; both PTSB
+  configs use split or signed amounts), so the exposure today is entirely via
+  user-defined formats loaded through `from_dict()` — which is also the path
+  with no review step.
+
+## 12. `get("user:abc")` raises a bare `ValueError` instead of an `AppError`
+- **Where:** `src/statements/registry.py`, `StatementFormatRegistry.get()`.
+- **Symptom:** the user branch is
+  `return self._get_user(int(identifier[len(self.USER_PREFIX):]))` with no
+  guard. Any non-numeric suffix (`"user:abc"`, `"user:"`, `"user:1.5"`)
+  escapes as `ValueError: invalid literal for int() with base 10: 'abc'`.
+  Every other lookup failure in this class raises a structured `AppError` with
+  a status code, which the API layer surfaces directly — so a malformed
+  identifier becomes an unhandled 500 rather than a 404/400 with a useful
+  message.
+- **How it gets in:** `accounts.statement_format` is a free-form TEXT column
+  (see item 7), so a typo or hand-edited row reaches `get()` unvalidated. The
+  upload route calls `get_processor(identifier=account['statement_format'], …)`
+  with whatever is stored.
+- **Fix:** wrap the parse and raise `AppError(NOT_FOUND, …)` — or `BAD_REQUEST`
+  if you'd rather distinguish "malformed identifier" from "no such format".
+  The bare-key fall-through below it already produces exactly the right error
+  for unrecognised input, so the simplest fix is to let a non-numeric suffix
+  fall through to it.
+- **Tests:** `tests/test_statements/test_registry.py`, marker
+  `NON_NUMERIC_USER_ID` (2 tests). They assert `AppError` with a 400 or 404, so
+  either choice passes.
+- **Risk:** low.
+
+## 13. Injected empty dicts are silently replaced by the module defaults
+- **Where:** `src/statements/registry.py`,
+  `StatementFormatRegistry.__init__()`.
+- **Symptom:** all three dependencies use `or` for their defaults:
+  `self._builtin = builtin_configs or STATEMENT_CONFIGS`. An empty dict is
+  falsy, so `StatementFormatRegistry(builtin_configs={})` — "I want no
+  built-ins" — silently gets the real `STATEMENT_CONFIGS` instead. Same for
+  `custom_processors={}`.
+- **Why it matters:** the class docstring advertises all three as injectable
+  for testing, and this is the one injection that silently does the opposite
+  of what's asked. A test that registers no built-ins to check empty-state
+  behaviour would pass against the real configs and prove nothing. It's also
+  a live footgun if a caller ever wants a deliberately empty registry.
+- **Fix:** use an explicit None check:
+  `self._builtin = STATEMENT_CONFIGS if builtin_configs is None else builtin_configs`.
+  `statement_format_repo` has the same shape but no practical failure mode —
+  worth changing all three for consistency.
+- **Test:** `tests/test_statements/test_registry.py`, marker
+  `EMPTY_INJECTION_IGNORED` (1 test).
+- **Risk:** very low. Nothing in `src/` passes an empty dict today.
+
+## 14. Revolut `_parse_description` — dead `fillna` that breaks in pandas 3.0
+- **Where:** `src/statements/processors/revolut.py`, `_parse_description()`.
+- **Symptom:** `df['Merchant'].fillna('', inplace=True)` is chained assignment
+  on a temporary Series. It already does nothing, and pandas says so:
+  > FutureWarning: A value is trying to be set on a copy of a DataFrame or
+  > Series through chained assignment using an inplace method. The behavior
+  > will change in pandas 3.0. This inplace method will never work because the
+  > intermediate object on which we are setting values always behaves as a copy.
+
+  The code is correct today only because the `lambda` below it re-checks with
+  `pd.notna(row.get('Merchant'))`, so the no-op `fillna` is never load-bearing.
+  The project pins `pandas>=2.3.3`, so a 3.0 bump would turn the warning into
+  an error.
+- **Fix:** delete the line — the `pd.notna` guard already covers nulls. If you
+  prefer to keep the normalisation, write it as
+  `df['Merchant'] = df['Merchant'].fillna('')`.
+  While in here, the `df.apply(..., axis=1)` is a row-wise Python loop over the
+  whole statement; a vectorised version would be both faster and simpler:
+  ```python
+  merchant = df['Merchant'].fillna('').astype(str).str.strip()
+  df['description'] = df['description'].where(
+      merchant == '', df['description'] + ' - ' + merchant
+  )
+  ```
+  That also fixes #15 and drops the trailing-whitespace oddity pinned in
+  `test_merchant_whitespace_is_not_stripped_from_the_output`.
+- **Tests:** none marked — current behaviour is correct, so this is a latent
+  failure. `tests/test_statements/test_processors_revolut.py` emits the
+  FutureWarning on every merchant test, which is the visible signal.
+- **Risk:** low now, breaks on a pandas major bump. Worth pairing with a
+  `filterwarnings = error::FutureWarning` entry in `pytest.ini` so the next
+  one of these is caught at write time rather than at upgrade time.
+
+## 15. Revolut merchant enrichment crashes on a numeric merchant value
+- **Where:** `src/statements/processors/revolut.py`, `_parse_description()`.
+- **Symptom:** the guard is
+  `pd.notna(row.get('Merchant')) and row.get('Merchant', '').strip()`.
+  `.strip()` is called on the raw cell value, so if pandas types the Merchant
+  column as numeric — a CSV where the merchant is something like `7874`, or a
+  column that is mostly blank with a few numeric-looking entries — the row
+  raises `AttributeError: 'int' object has no attribute 'strip'`.
+  Because this happens inside `df.apply`, one bad cell aborts the entire
+  import with a 500; the user loses the whole file over one row.
+- **Fix:** coerce before testing — `str(row.get('Merchant', '')).strip()` — or
+  adopt the vectorised rewrite in #14, which casts with `.astype(str)` and
+  fixes both at once.
+- **Tests:** `tests/test_statements/test_processors_revolut.py`, marker
+  `NUMERIC_MERCHANT` (2 tests: the value should be coerced, and one bad row
+  shouldn't take down the rest of the file).
+- **Risk:** low likelihood, total failure when hit. Untriggerable today because
+  `RevolutStatementProcessor` isn't wired up (see #16).
+
+## 16. Revolut custom processor is written but not registered
+- **Where:** `src/statements/registry.py`, `CUSTOM_PROCESSORS`.
+- **Symptom:** the dict is empty with `'revolut_current': RevolutStatementProcessor`
+  commented out, so `get_processor('builtin:revolut_current', …)` returns a
+  plain `ConfigurableStatementProcessor`. Revolut imports therefore get no
+  currency filtering and no merchant enrichment, and `list_all()` reports
+  `has_custom_processor: False` for Revolut in the UI picker.
+- **Decide:** if the processor is meant to be live, uncomment it (and import
+  the class) — but fix #15 first, since registering it is what makes that
+  crash reachable. If it was deliberately parked, say so in a comment, because
+  right now it reads as an oversight.
+- **Tests:** `tests/test_statements/test_processors_revolut.py` covers the
+  class directly, so it's tested either way.
+  `test_registry.py::TestListAll::test_has_custom_processor_flag` uses an
+  injected mapping, so it won't change when this is switched on.
+- **Risk:** behavioural change for Revolut imports — multi-currency rows would
+  start being dropped rather than imported at face value. Worth checking
+  against a real export before flipping.
+
+## 17. `MAX_WORKERS` / `GEMINI_MAX_CONCURRENCY` aren't validated as >= 1
+- **Where:** `src/config.py` `_validate()`; surfaces in
+  `src/api/services/parallel_processor.py` and `async_processor.py`.
+- **Symptom:** `_validate()` checks the three receipt-matching settings but not
+  the concurrency ones. `MAX_WORKERS=0` passes config load, flows through
+  `get_optimal_workers()` unchanged (`0 is not None`, so the "calculate a
+  sensible default" branch is skipped), and finally dies inside
+  `ProcessPoolExecutor(max_workers=0)` with
+  `ValueError: max_workers must be greater than 0` — at upload time, mid-stream,
+  after the user has picked their files. A negative value does the same.
+  `GEMINI_MAX_CONCURRENCY=0` is the async equivalent already noted at the end
+  of the "Async processor" section: it yields `Semaphore(0)` and deadlocks
+  until the stream timeout, which is worse because it looks like a hang.
+- **Fix:** add to `_validate()`:
+  ```python
+  if s.max_workers < 1:
+      raise ConfigError("MAX_WORKERS must be >= 1")
+  if s.gemini_max_concurrency < 1:
+      raise ConfigError("GEMINI_MAX_CONCURRENCY must be >= 1")
+  ```
+  Failing at boot is the right behaviour for a misconfigured deployment.
+- **Related:** `src/api/constants.py` defines `MAX_WORKERS_LIMIT = 8` and
+  `DEFAULT_MAX_WORKERS = 2`, neither of which is referenced anywhere. Either
+  wire `MAX_WORKERS_LIMIT` into the same validation as an upper bound, or
+  delete both — `config.py` already hardcodes the default of 2 separately,
+  so today there are two sources of truth that nothing keeps in sync.
+- **Tests:** `tests/test_api/test_services/test_parallel_processor.py`:
+  `test_zero_is_treated_as_explicit` and
+  `test_zero_workers_blows_up_when_the_pool_is_built` pin current behaviour.
+  Update them to a config-level `ConfigError` test when fixed.
+- **Risk:** low. Deployment-config only, no runtime path change for valid values.
+
+# Cash transaction service bugs found while adding tests
+
+## 18. Generated counterparts are missing `source_relationship='generated'`
+- **Where:** `src/services/cash_transactions.py`,
+  `generate_cash_transactions()` — the bulk `executemany` INSERT.
+- **Symptom:** the batch insert sets `source_transaction_id` but **not**
+  `source_relationship`, so counterparts land with `source_relationship = NULL`.
+  Every soft-delete rule in `TransactionRepository` keys off that column:
+  - `_live_generated_children()` filters `source_relationship = 'generated'`,
+    so `delete_transaction(source)` reports `cascaded_ids: []` and leaves the
+    cash-side mirror live. The user deletes an ATM withdrawal and the Cash
+    account keeps a phantom +100.00, silently unbalancing the Cash balance.
+  - `bulk_delete_transactions()` has the same blind spot.
+  - `restore_transaction()` only restores children with
+    `deleted_reason='cascade'`, which these never get.
+  The sibling write path `_insert_cash_transaction()` (used by
+  `create_cash_transaction` and `generate_cash_transaction_from_receipt`)
+  *does* pass `'generated'` — so the two paths disagree, and the bulk path is
+  the one the Generate Cash flow actually uses.
+- **Fix:** add the column and a literal `'generated'` to the `executemany`
+  INSERT, matching `_insert_cash_transaction()`. Then decide on a backfill:
+  existing rows with `source_transaction_id IS NOT NULL AND
+  source_relationship IS NULL` are all from this path, so a one-line migration
+  can set them — worth doing, otherwise historic cash rows stay un-cascadeable.
+- **Tests:** `tests/test_services/test_cash_transactions.py`, marker
+  `GENERATED_MISSING_RELATIONSHIP` (2 tests: the column is set; deleting the
+  source cascades).
+- **Risk:** low to fix, and it closes a real data-integrity hole. The cascade
+  machinery and its tests already exist — this path just never opted in.
+
+## 19. `generate_cash_transactions()` ignores soft deletes entirely
+- **Where:** `src/services/cash_transactions.py`,
+  `generate_cash_transactions()` — the source `SELECT` and the
+  "already generated" `SELECT`.
+- **Symptom:** neither query filters `deleted_at IS NULL`, giving two wrong
+  behaviours:
+  1. **Deleted sources are mirrored.** Selecting a soft-deleted transaction
+     generates a live Cash counterpart for a transaction the user has already
+     deleted. (Reachable via any caller that passes stale IDs — the recycle-bin
+     view lists deleted transactions by design.)
+  2. **Deleted counterparts block regeneration forever.** The
+     `already_generated` check matches soft-deleted rows, so once a user
+     deletes a generated cash row, the source is permanently reported as
+     `skipped` and can never be regenerated. There is no UI path to undo that
+     short of restoring the deleted counterpart.
+  (2) is the more likely to be hit, and there's no workaround.
+- **Fix:** add `AND deleted_at IS NULL` to both queries. For (1), consider
+  whether a deleted source should be *rejected* (with its ID in
+  `rejected_ids`) rather than silently absent from the result — a caller
+  passing a deleted ID has a stale view and probably wants to be told.
+  Note the interaction with #18: once the cascade works, deleting a source
+  also deletes its counterpart, so a later "undelete and regenerate" flow
+  should go through `restore_transaction()` rather than regenerating.
+- **Tests:** `tests/test_services/test_cash_transactions.py`, marker
+  `SOFT_DELETE_IGNORED` (2 tests). They assert the desired behaviour, so
+  pick the rejection semantics before unmarking the first one.
+- **Risk:** low to fix. Fix alongside #18 — both are in the same method and
+  both are about the soft-delete contract.
+
+## 20. `BatchProcessor` (src/api/utils/sse.py) is dead code that has drifted
+- **Where:** `src/api/utils/sse.py`, `BatchProcessor`.
+- **Status:** no callers anywhere in `src/` (only a pdoc search-index hit in
+  `backend/docs/`). Every live streaming path goes through
+  `StreamEventReporter` plus `ParallelStreamProcessor` /
+  `AsyncReceiptStreamProcessor`.
+- **Why it's a liability rather than harmless:** it emits the same SSE
+  protocol as the live path, but has drifted from it, so anyone who revives it
+  for a new batch endpoint inherits subtly broken streaming:
+  - **`completed` omits the tally.** It calls
+    `SSEEventBuilder.completed(self.processed_count)` with no `successes` /
+    `errors`, while `StreamEventReporter.completed()` supplies both. A client
+    written against the receipts stream reads `undefined` for each.
+  - **No abort path.** Nothing reports files that were announced as
+    `processing` but never produced a result, so a failure mid-batch leaves
+    the UI with rows stuck on the spinner forever.
+  - **No heartbeat.** A long sequential batch sits silent until a proxy or
+    gunicorn kills the connection.
+  - **`max_workers` is accepted and ignored.** The constructor stores it;
+    `process_sequential()` always reports `workers=1` and runs serially. A
+    caller passing `max_workers=8` gets no parallelism and no warning.
+  - **Counters aren't thread-safe**, unlike `StreamEventReporter` — fine while
+    it's sequential, a trap if someone adds a `process_parallel()`.
+- **Recommended fix: delete the class.** If a second batch endpoint is ever
+  needed, `StreamEventReporter` already owns the protocol correctly and
+  `ParallelStreamProcessor` already does the execution; a sequential variant
+  would be a handful of lines on top of the reporter rather than a parallel
+  implementation of the same protocol.
+- **Tests:** `tests/test_api/test_utils/test_sse_batch_processor.py` pins
+  current behaviour (31 tests), including a `TestProtocolDrift` class that
+  asserts each divergence above. Delete the file alongside the class.
+- **Risk:** none to delete — nothing imports it. The only cost is if there's
+  an unmerged branch depending on it, worth checking before removal.
+
+## 21. `result_data` can overwrite the SSE event envelope
+- **Where:** `src/api/utils/sse.py`, `SSEEventBuilder.success()`.
+- **Symptom:** the payload is spread last:
+  ```python
+  {"status": "success", "file_index": ..., "filename": ..., **result_data, **extra}
+  ```
+  so a worker payload containing `status`, `file_index`, `filename`,
+  `progress` or `timestamp` silently overwrites the envelope. A payload with
+  `status` set turns a success event into something the client won't
+  recognise as a success at all.
+- **Current exposure:** none — `worker_common.success()` uses `receipt_id`,
+  `receipt_status`, `original_filename`, `stored_filename`, `extracted_data`,
+  and there's already a test pinning that it avoids the reserved keys
+  (`test_receipt_stream_processor.py::test_result_data_cannot_clobber_event_envelope`).
+  So this is a latent trap for the *next* worker payload, not a live bug.
+- **Fix:** make the envelope win, by spreading `result_data` first, or nest the
+  payload under a `result` key (a frontend change), or assert in
+  `_format_event()` that the payload and envelope keys don't intersect. The
+  nested option is cleanest but touches the client; the first is a one-line
+  reorder.
+- **Tests:** `test_sse_batch_processor.py::TestProtocolDrift::test_result_data_can_clobber_the_event_envelope`
+  documents the current behaviour.
+- **Risk:** low now, annoying to debug if it ever fires.
+
+# API validation-layer bugs (src/api/utils/validators.py)
+
+## 22. `in_range()` crashes on non-numeric input instead of rejecting it
+- **Where:** `src/api/utils/validators.py`, `FieldValidator.in_range()`.
+- **Symptom:** the bounds are applied with bare `<` / `>`:
+  ```python
+  if min_val is not None and self.value < min_val:
+  ```
+  With a non-numeric value that raises
+  `TypeError: '<' not supported between instances of 'str' and 'int'`, which
+  escapes the validator entirely. Every other check in the class turns bad
+  input into a `ValidationError`; this one turns it into a 500.
+- **Current exposure:** limited but not zero. Most callers transform first
+  (`.transform(parse_int).in_range(...)`), and `transform` stops the chain on
+  failure, so the common paths are safe. It is reachable wherever `in_range`
+  is used without a preceding `transform` or `is_type` —
+  `validate_single_field(..., min_val=...)` with no `transformer` is the
+  clearest route, and that's a public helper.
+- **Fix:** guard the comparison, e.g. reject non-`(int, float)` values with a
+  `type_error` before comparing, or wrap the comparison in try/except
+  `TypeError` and emit a validation error. Worth matching the other methods
+  and setting `_stopped` on failure — see #23.
+- **Test:** `tests/test_api/test_utils/test_validators.py`, marker
+  `IN_RANGE_TYPE_ERROR`.
+- **Risk:** low to fix.
+
+## 23. `in_range()` is the only check that doesn't stop the chain
+- **Where:** same method.
+- **Symptom:** every other check (`required`, `is_type`, `in_set`,
+  `transform`, `strip_string`) sets `self._stopped = True` on failure so later
+  checks are skipped. `in_range` doesn't, so a value can accumulate two errors
+  from one chain (`FieldValidator('n', 0).in_range(1, 10).is_type(str)` yields
+  two). Only the first error is ever surfaced — `get_result()` and
+  `first_error_message()` both read `errors[0]` — so the second is dead weight
+  rather than a visible bug.
+- **Note:** `in_range` also uses `elif` between the min and max checks, which
+  is fine given the bounds can't both fail, but reads as though it were
+  guarding against that.
+- **Fix:** set `_stopped` on failure for consistency. Behaviour-neutral for
+  callers today, so safe to fold into #22.
+- **Test:** `TestInRange::test_does_not_stop_the_chain` pins current
+  behaviour; update it with the fix.
+- **Risk:** very low. Cosmetic unless someone starts surfacing all errors.
+
+## 24. `validate_boolean_fields()` can't fail, so bad input becomes `False`
+- **Where:** `src/api/utils/validators.py`, `validate_boolean_fields()`.
+- **Symptom:** it bypasses the validator machinery entirely:
+  ```python
+  validator.validated[field] = parse_bool_from_string(data[field])
+  ```
+  No `ValidationError` is ever produced. `parse_bool_from_string` returns True
+  only for `'true'`, `'1'`, `'yes'` (case-insensitive) and False for anything
+  else, so `?is_kids=maybe`, `?is_kids=y`, `?is_kids=on` and a typo'd
+  `?is_kids=ture` all silently mean **False**.
+  For a filter that means the user gets the wrong rows back with no error.
+  This is used on the transaction list (`is_kids`, `is_one_off`, `is_credit`,
+  `has_receipt`, `include_deleted`, `deleted_only`) and on the receipts list.
+  `include_deleted` / `deleted_only` are the ones to care about: a typo there
+  quietly changes which records are visible.
+- **Fix:** have `parse_bool_from_string` distinguish "unrecognised" from
+  "false" — return None, or raise `ValueError` — and route the field through
+  `validator.validate_field(...)` so an unparseable value becomes a 400 with a
+  message naming the field. Accepting the usual extra spellings
+  (`on`/`off`, `y`/`n`, `t`/`f`) at the same time would be kind.
+  Careful: `parse_bool_from_string` is also used by `FieldValidator.as_bool()`
+  and directly in route code, so check all callers before changing its return
+  contract.
+- **Test:** `tests/test_api/test_utils/test_validators.py`, marker
+  `BOOLEAN_FIELDS_NEVER_FAIL`. `test_unrecognised_string_is_false_not_an_error`
+  pins the current `parse_bool_from_string` behaviour and should be updated
+  alongside.
+- **Risk:** low to fix; the silent-wrong-results behaviour is the worst of the
+  three here.
+
+## 25. `paginated_response` infers `has_more` from the page size
+- **Where:** `src/api/utils/response_helpers.py`, `paginated_response()`.
+- **Symptom:** `'has_more': len(items) == limit`. Two wrong answers fall out:
+  1. **False positive on an exactly-full last page.** 100 transactions with
+     `limit=50, offset=50` returns `has_more=True`; the client fetches
+     `offset=100`, gets an empty page, and only then learns it was done. At
+     best a wasted round trip, at worst an infinite-scroll component that
+     renders a spinner for a page that will never arrive.
+  2. **`limit=0` reports `has_more=True` on an empty page**, since
+     `len([]) == 0` is true. Not reachable through the API today —
+     `validate_pagination` enforces `1 <= limit <= 500` — but
+     `paginated_response` is a public helper with no guard of its own.
+- **Callers:** `transactions.get_transactions`, `transactions` search, and
+  `tabular_files.get_uploads`.
+- **Fix:** pass the real total. Every caller already has a repository method
+  that can supply it (`count_uploads()`, and `TransactionRepository` would
+  need a matching `count_transactions()`), so:
+  ```python
+  def paginated_response(items, limit, offset, total=None, ...):
+      has_more = (offset + len(items)) < total if total is not None else len(items) == limit
+  ```
+  keeps the current behaviour for callers that don't pass a total, and makes
+  `total` available to the client for page counts — which the UI will want
+  anyway. `ReceiptRepository.list()` already returns `(rows, total)`, so the
+  pattern exists.
+- **Tests:** `tests/test_api/test_utils/test_response_helpers.py`, marker
+  `HAS_MORE_ON_EMPTY_PAGE` (the `limit=0` case).
+  `test_has_more_true_when_the_page_is_full` pins the current behaviour for
+  the exactly-full page and should be updated with the fix.
+- **Risk:** low to fix; needs a `count_transactions()` on the repository, plus
+  a frontend check that nothing depends on the current over-reporting.
+
+## 26. Echoed `search_parameters` are serialised as RFC 822, not ISO
+- **Where:** `src/api/utils/response_helpers.py`, `search_response()`, via
+  Flask's JSON encoder.
+- **Symptom:** `search_response` echoes the validated params straight back.
+  Those params have been through `parse_date`, so they're `datetime` objects
+  by then, and Flask renders them as `'Mon, 01 Jan 2024 00:00:00 GMT'`. The
+  client sent `'2024-01-01'` and gets a differently-formatted string back, so
+  naively re-submitting the echoed parameters would fail `parse_date`
+  validation.
+- **Caller:** `transactions.find_transactions` (POST /transactions/search),
+  which echoes `transaction_date`.
+- **Fix:** stringify dates before echoing (`.date().isoformat()`), or echo the
+  raw request payload rather than the validated one. The second is simpler and
+  probably what the client expects — it asked for these values.
+- **Test:** `test_response_helpers.py::TestSearchResponse::test_datetime_parameters_echo_back_as_http_dates_not_iso`
+  documents current behaviour.
+- **Risk:** low. Only matters if the frontend round-trips the echoed params;
+  worth a quick check of how the search view uses them.
+
+# Upload route bugs found while adding tests for `uploads.py` helpers
+
+## 27. `FieldValidator.integer()` doesn't exist — both upload validators always raise
+- **Where:** `src/api/utils/validators.py` (`FieldValidator`), called from
+  `src/api/routes/uploads.py`, `validate_create_upload()` and
+  `validate_update_upload()`.
+- **Symptom:** both functions call `.optional().integer(min_val=0)` for
+  `row_count` and `column_count`. `FieldValidator` has no `integer` method
+  (it has `required`, `optional`, `is_type`, `in_range`, `in_set`,
+  `transform`, `as_bool`, `strip_string`). The call is evaluated eagerly
+  whether or not the payload contains those keys, so **every** call raises
+  `AttributeError: 'FieldValidator' object has no attribute 'integer'` — a
+  500 from `POST /uploads` and `PUT /uploads/<id>` on any input.
+- **Fix:** add the method so the route code is unchanged:
+  ```python
+  def integer(self, min_val: Optional[int] = None, max_val: Optional[int] = None) -> 'FieldValidator':
+      """Coerce to int and optionally bound it."""
+      return (
+          self.transform(parse_int, f"{self.field_name} must be an integer")
+              .in_range(min_val, max_val)
+      )
+  ```
+  `parse_int` is defined later in the module but resolved at call time, so
+  that's fine. Decide on two edge cases first, because `int()` is lenient:
+  `5.7` truncates to `5` silently, and `True` becomes `1`. If either should
+  be rejected, check `isinstance` (excluding `bool`, and requiring
+  `float.is_integer()`) before transforming.
+- **Related:** #22 (`in_range` on non-numeric input) and #23 (`in_range`
+  doesn't set `_stopped`). Building `integer()` on `transform` first keeps #22
+  unreachable from this path, but fix all three together.
+- **Tests:** `TestValidateCreateUpload` and `TestValidateUpdateUpload` in
+  `tests/test_api/test_routes/test_uploads.py` (module path assumed). They
+  fail with `AttributeError` until this lands, so fix and tests go in the
+  same commit. Add a direct `FieldValidator.integer` test in
+  `test_validators.py` covering `"5"`, `5`, `"abc"`, `-1`, `None` (optional),
+  and whichever of `5.7` / `True` you decide to reject.
+- **Risk:** low to fix; high impact while unfixed. It's worth grepping for
+  other `validator.field(...)` chains calling methods that don't exist
+  (`.integer`, `.string`, `.boolean`, …) — a quick way is to import every
+  route module and run a payload through each `validate_*` helper.
+
+## 28. `strip_string()` doesn't type-check, so non-strings pass through
+- **Where:** `src/api/utils/validators.py`, `FieldValidator.strip_string()`.
+- **Symptom:** the method only acts `if isinstance(self.value, str)`; any
+  other type is returned unchanged and unreported. `{"filename": 123}`,
+  `{"file_type": ["csv"]}` and `{"filename": {"a": 1}}` all validate
+  successfully, and the repository then receives a non-string for a TEXT
+  column (SQLite will happily store an int there).
+- **Fix:** either make `strip_string()` fail with a `type_error` when the
+  value isn't a `str` (matching `is_type`), or add a separate
+  `.string()` step and chain it explicitly. The first is simpler, but check
+  callers — anything relying on `strip_string()` being a no-op for numbers
+  would start failing.
+- **Test:** `test_uploads.py::TestValidateCreateUpload::test_non_string_filename_rejected`
+  is already written and marked `xfail(strict=True)`; remove the marker in
+  the same commit as the fix.
+- **Risk:** low to medium. Behavioural change for every field validated with
+  `strip_string()`, so re-run the API suite.
+
+## 29. Validation failures lose their code and field
+- **Where:** `src/api/routes/uploads.py`, both validators (the final
+  `if not validator.is_valid()` block). The same pattern is probably
+  repeated in other route modules — grep for
+  `invalid_value(validator.first_error_message())`.
+- **Symptom:** the first validator error is re-raised as
+  `invalid_value(message)`, discarding two things the validator already knew:
+  - `field` is left as `None`, so the client can't highlight the offending
+    input.
+  - `code` is always `INVALID_VALUE`, even for a missing required field
+    (which the validator tagged `"required"` and `ErrorCode.REQUIRED_FIELD`
+    exists for). The frontend can't distinguish "missing" from "malformed".
+- **Fix:** add one shared helper rather than patching each route:
+  ```python
+  def raise_first_error(validator: RequestValidator) -> None:
+      err = validator.errors[0]
+      if err.code == 'required':
+          raise required(err.field)
+      raise invalid_value(err.message, field=err.field)
+  ```
+  and replace the repeated block. Map the other validator codes
+  (`type_error`, `min_value`, `transform_error`, …) to `ErrorCode` values if
+  you want finer granularity.
+- **Tests:** `assert_invalid()` in `test_uploads.py` currently asserts
+  `code == INVALID_VALUE` and doesn't check `field`. Update it with the fix,
+  and assert `field` for at least the required and range cases.
+- **Risk:** low. Needs a frontend check that nothing keys off
+  `INVALID_VALUE` for missing fields.
+
+## 30. Non-object JSON bodies crash the route instead of returning 400
+- **Where:** `src/api/routes/uploads.py`, `create_upload()`,
+  `update_upload()` and `update_upload_data_row()`, plus the validators they
+  call.
+- **Symptom:** the only body check is `if not data`. A truthy non-dict —
+  `[1, 2]`, `"abc"`, `5` — passes it and reaches `data.keys()` in
+  `logger.debug(...)` (AttributeError) or `'row_data' not in data`
+  (TypeError for an int), which `handle_errors` presumably turns into a 500.
+- **Fix:** check the type once, in the `require_json` decorator if it's the
+  natural home, otherwise in each handler:
+  ```python
+  if not isinstance(data, dict):
+      raise invalid_value('Request body must be a JSON object')
+  ```
+  which also makes the `if not data: raise required('Request body')` branch
+  the only one left for `{}`.
+- **Tests:** parametrise `[1, 2]`, `"abc"`, `5` against both validators and
+  the three routes; expect 400.
+- **Risk:** very low.
+
+## 31. `columns` accepts any type
+- **Where:** `src/api/routes/uploads.py`, both validators —
+  `validator.field('columns').optional()` with nothing after it.
+- **Symptom:** `"columns": 42`, `"columns": "a,b"` and
+  `"columns": {"x": 1}` all validate. Whether that's a bug depends on what
+  the repository does with it (JSON-serialises it? stores it verbatim?).
+- **Fix:** decide the intended shape. If it's a list of strings,
+  `.optional().is_type(list)` plus a per-element check (or a small
+  `list_of_strings()` validator method) covers it.
+- **Tests:** none yet — write them once the shape is decided. A
+  characterisation test documenting the current behaviour would be worth
+  adding in the meantime so the change is visible in the diff.
+- **Risk:** low, but check what existing uploads store in `columns` before
+  tightening, so the update route doesn't start rejecting round-tripped data.
