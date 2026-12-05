@@ -91,19 +91,22 @@ class RevolutStatementProcessor(StatementProcessor):
 
     def _parse_description(self, df: pd.DataFrame) -> pd.DataFrame:
         """Build description from the description column plus merchant name.
-
         Calls the parent `_parse_description()` first (which reads and
         cleans the configured description column), then appends the
-        `Merchant` column value if present and non-empty, separated by
+        `Merchant` column value if present and non-blank, separated by
         " - ".
+
+        Merchant values are coerced to `str` and stripped before use, so
+        a merchant pandas typed as a number (e.g. a CSV cell of "7874")
+        is appended rather than raising, and surrounding whitespace does
+        not leak into the description.
 
         This gives the categorizer a richer string to match against
         (e.g. "Card Payment - Tesco Express" rather than just
         "Card Payment").
-
+        
         Args:
             df: DataFrame with at least the description column populated.
-
         Returns:
             DataFrame with `description` column enriched with merchant
             info where available.
@@ -112,12 +115,13 @@ class RevolutStatementProcessor(StatementProcessor):
 
         # Revolut often has merchant name in a separate column
         if 'Merchant' in df.columns:
-            df['Merchant'].fillna('', inplace=True)
-            df['description'] = df.apply(
-                lambda row: f"{row['description']} - {row['Merchant']}"
-                if pd.notna(row.get('Merchant')) and row.get('Merchant', '').strip()
-                else row['description'],
-                axis=1
+            raw = df['Merchant']
+            # astype(str) so a merchant pandas typed as a number can't break
+            # the string ops. Nulls are masked explicitly rather than filled.
+            merchant = raw.astype(str).str.strip()
+            has_merchant = raw.notna() & (merchant != '')
+            df['description'] = df['description'].where(
+                ~has_merchant, df['description'] + ' - ' + merchant
             )
 
         return df
