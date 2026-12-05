@@ -9,14 +9,9 @@ import pytest
 
 from src.database.errors import DatabaseError
 from src.database.repositories.accounts import AccountRepository
+from src.database.migrations import MIGRATIONS
 from src.services.cash_transactions import CashTransactionService
 
-GENERATED_MISSING_RELATIONSHIP = pytest.mark.xfail(
-    reason="generate_cash_transactions() inserts counterparts without "
-           "source_relationship='generated', so the soft-delete cascade and "
-           "restore logic in TransactionRepository never sees them - backlog",
-    strict=True,
-)
 
 SOFT_DELETE_IGNORED = pytest.mark.xfail(
     reason="generate_cash_transactions() filters on neither the source's nor "
@@ -330,14 +325,12 @@ class TestGenerateValidation:
 # --------------------------------------------------------------------------- #
 class TestSoftDeleteInteraction:
 
-    @GENERATED_MISSING_RELATIONSHIP
     def test_counterpart_is_marked_as_generated(self, service, make_source, row):
         """TransactionRepository keys its cascade off source_relationship."""
         created = service.generate_cash_transactions(
             [make_source()])["transactions"][0]
         assert row(created["id"])["source_relationship"] == "generated"
 
-    @GENERATED_MISSING_RELATIONSHIP
     def test_deleting_the_source_cascades_to_the_counterpart(
         self, service, make_source, row, app_with_db
     ):
@@ -351,6 +344,22 @@ class TestSoftDeleteInteraction:
 
         assert result["cascaded_ids"] == [created["id"]]
         assert row(created["id"])["deleted_reason"] == "cascade"
+
+    def test_restoring_the_source_restores_the_counterpart(
+        self, service, make_source, row, app_with_db
+    ):
+        from src.database.repositories.transactions import TransactionRepository
+
+        source = make_source()
+        created = service.generate_cash_transactions([source])["transactions"][0]
+
+        with app_with_db.app_context():
+            repo = TransactionRepository()
+            repo.delete_transaction(source)
+            result = repo.restore_transaction(source)
+
+        assert result["restored_ids"] == [created["id"]]
+        assert row(created["id"])["deleted_at"] is None
 
     @SOFT_DELETE_IGNORED
     def test_deleted_source_is_not_mirrored(self, service, make_source,
@@ -613,3 +622,123 @@ class TestBuildResult:
         result = CashTransactionService._build_result([], [], [], None)
         assert result["created_count"] == 0
         assert result["upload_id"] is None
+
+
+# --------------------------------------------------------------------------- #
+# Generated relationship backfill migrations
+# --------------------------------------------------------------------------- #
+BACKFILL = "transactions.backfill_generated_relationship"
+DELETED_AT = "2024-01-01 00:00:00"
+
+
+@pytest.fixture
+def run_backfill(db_manager):
+    migration = next(m for m in MIGRATIONS if m.name == BACKFILL)
+
+    def _run():
+        with db_manager.transaction() as conn:
+            for statement in migration.statements:
+                conn.execute(statement)
+    return _run
+
+
+@pytest.fixture
+def legacy_counterpart(service, make_source, db_manager):
+    """A counterpart as the pre-fix code wrote it: linked but unmarked."""
+    def _make():
+        source = make_source()
+        created = service.generate_cash_transactions([source])["transactions"][0]
+        with db_manager.transaction() as conn:
+            conn.execute(
+                "UPDATE transactions SET source_relationship = NULL WHERE id = ?",
+                (created["id"],),
+            )
+        return source, created["id"]
+    return _make
+
+
+@pytest.fixture
+def mark_deleted(db_manager):
+    def _mark(transaction_id, reason="user"):
+        with db_manager.transaction() as conn:
+            conn.execute(
+                "UPDATE transactions SET deleted_at = ?, deleted_reason = ? "
+                "WHERE id = ?",
+                (DELETED_AT, reason, transaction_id),
+            )
+    return _mark
+
+
+class TestBackfillGeneratedRelationship:
+
+    def test_legacy_counterpart_is_marked_generated(
+        self, legacy_counterpart, run_backfill, row
+    ):
+        _, child = legacy_counterpart()
+        run_backfill()
+        assert row(child)["source_relationship"] == "generated"
+
+    def test_counterpart_of_a_live_source_stays_live(
+        self, legacy_counterpart, run_backfill, row
+    ):
+        _, child = legacy_counterpart()
+        run_backfill()
+        assert row(child)["deleted_at"] is None
+
+    def test_phantom_counterpart_is_cascade_deleted(
+        self, legacy_counterpart, mark_deleted, run_backfill, row
+    ):
+        source, child = legacy_counterpart()
+        mark_deleted(source)          # what the old delete left behind
+        run_backfill()
+
+        assert row(child)["deleted_reason"] == "cascade"
+        assert row(child)["deleted_at"] == row(source)["deleted_at"]
+
+    def test_restoring_the_source_brings_the_counterpart_back(
+        self, legacy_counterpart, mark_deleted, run_backfill, row, app_with_db
+    ):
+        from src.database.repositories.transactions import TransactionRepository
+
+        source, child = legacy_counterpart()
+        mark_deleted(source)
+        run_backfill()
+
+        with app_with_db.app_context():
+            result = TransactionRepository().restore_transaction(source)
+
+        assert result["restored_ids"] == [child]
+        assert row(child)["deleted_at"] is None
+
+    def test_hand_deleted_counterpart_keeps_its_reason(
+        self, legacy_counterpart, mark_deleted, run_backfill, row
+    ):
+        source, child = legacy_counterpart()
+        mark_deleted(child)
+        mark_deleted(source)
+        run_backfill()
+
+        assert row(child)["source_relationship"] == "generated"
+        assert row(child)["deleted_reason"] == "user"
+
+    def test_linked_rows_outside_the_cash_path_are_untouched(
+        self, make_source, run_backfill, row, db_manager
+    ):
+        parent, other = make_source(), make_source()   # both on the current account
+        with db_manager.transaction() as conn:
+            conn.execute(
+                "UPDATE transactions SET source_transaction_id = ? WHERE id = ?",
+                (parent, other),
+            )
+        run_backfill()
+        assert row(other)["source_relationship"] is None
+
+    def test_is_idempotent(
+        self, legacy_counterpart, mark_deleted, run_backfill, row
+    ):
+        source, child = legacy_counterpart()
+        mark_deleted(source)
+        run_backfill()
+        first = row(child)
+        run_backfill()
+        assert row(child) == first
