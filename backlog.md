@@ -1317,35 +1317,49 @@ Residual: the "mostly blank with a few numeric-looking entries" case no longer c
   behaviour; update it with the fix.
 - **Risk:** very low. Cosmetic unless someone starts surfacing all errors.
 
-## 24. `validate_boolean_fields()` can't fail, so bad input becomes `False`
-- **Where:** `src/api/utils/validators.py`, `validate_boolean_fields()`.
-- **Symptom:** it bypasses the validator machinery entirely:
-  ```python
-  validator.validated[field] = parse_bool_from_string(data[field])
-  ```
-  No `ValidationError` is ever produced. `parse_bool_from_string` returns True
-  only for `'true'`, `'1'`, `'yes'` (case-insensitive) and False for anything
-  else, so `?is_kids=maybe`, `?is_kids=y`, `?is_kids=on` and a typo'd
-  `?is_kids=ture` all silently mean **False**.
-  For a filter that means the user gets the wrong rows back with no error.
-  This is used on the transaction list (`is_kids`, `is_one_off`, `is_credit`,
-  `has_receipt`, `include_deleted`, `deleted_only`) and on the receipts list.
-  `include_deleted` / `deleted_only` are the ones to care about: a typo there
-  quietly changes which records are visible.
-- **Fix:** have `parse_bool_from_string` distinguish "unrecognised" from
-  "false" — return None, or raise `ValueError` — and route the field through
-  `validator.validate_field(...)` so an unparseable value becomes a 400 with a
-  message naming the field. Accepting the usual extra spellings
-  (`on`/`off`, `y`/`n`, `t`/`f`) at the same time would be kind.
-  Careful: `parse_bool_from_string` is also used by `FieldValidator.as_bool()`
-  and directly in route code, so check all callers before changing its return
-  contract.
-- **Test:** `tests/test_api/test_utils/test_validators.py`, marker
-  `BOOLEAN_FIELDS_NEVER_FAIL`. `test_unrecognised_string_is_false_not_an_error`
-  pins the current `parse_bool_from_string` behaviour and should be updated
-  alongside.
-- **Risk:** low to fix; the silent-wrong-results behaviour is the worst of the
-  three here.
+## **24. validate_boolean_fields() can't fail, so bad input becomes False — RESOLVED**
+
+**Status:** Resolved (05/12/2026)
+
+**Where:** src/api/utils/validators.py: `parse_bool_from_string()`, `FieldValidator.as_bool()`, `validate_boolean_fields()`. Callers in the transactions routes (`validate_transaction_filters`, `validate_transaction_update`, `validate_transaction_search`) and the receipts routes (`delete_receipt`).
+
+**Was:** `validate_boolean_fields()` wrote `parse_bool_from_string(...)` straight into `validator.validated`, and any unrecognised string parsed as `False`. So `?include_deleted=ture` or `?is_kids=maybe` silently changed which rows came back. A string like `"is_kids": "maybe"` in an update body was written to the database as `False`.
+
+**Fix:**
+- **Parser:** `parse_bool_from_string` now raises `ValueError` on an unrecognised string.
+  - Accepted true values: `true/t/1/yes/y/on`.
+  - Accepted false values: `false/f/0/no/n/off`.
+  - Matching is case-insensitive and ignores surrounding whitespace.
+  - `None` still returns `None`, bools pass through, and other non-strings still fall back to truthiness.
+- **`as_bool()`:** now goes through `transform()`, so a bad value becomes a `ValidationError` with the message "`<field>` must be a boolean (true or false)".
+- **`validate_boolean_fields()`:** now uses `validate_field()`. It builds the `FieldValidator` from the `data` argument rather than `validator.field()`, because callers may pass a different mapping from the one the validator was created with.
+- **Route callers:**
+  - `validate_transaction_search` now validates `include_matched` through `.optional().as_bool()`.
+  - `delete_receipt` catches `ValueError` on `force` and raises `invalid_value(..., field='force')`.
+  - `validate_transaction_filters` and `validate_transaction_update` already checked `is_valid()`, so they needed no change.
+
+**Correction to original entry:** the receipts list does not use `validate_boolean_fields`; `_parse_list_params` has no boolean parameters.
+
+**Behaviour changes:**
+- `''` still means `False`, so `?flag=` behaves as before.
+- `?force=on`, `y` or `t` now force-deletes a linked receipt; these spellings were previously refused.
+- A JSON `null` for a boolean field is now omitted rather than stored as `None`:
+  - in updates, `{"is_kids": null}` alone now returns "No valid fields to update";
+  - in search, `{"include_matched": null}` now falls through to the default `True`.
+- After deploy, watch the `Validation failed:` logs for frontend values (e.g. `undefined`) that used to be silently `False` and are now 400s.
+
+**Test:** tests/test_api/test_utils/test_validators.py.
+- The `BOOLEAN_FIELDS_NEVER_FAIL` marker is removed.
+- `test_unrecognised_string_is_false_not_an_error` is replaced by `test_unrecognised_string_raises`.
+- New cases cover the added spellings, whitespace, `as_bool` rejection, field-named error messages, MultiDict input, and a bad field not blocking good ones.
+- Route-level tests for `include_matched` and `force` are still to add.
+
+**Follow-ups found while fixing (not part of this item):**
+- `GET /transactions/deleted?deleted_only=...` looks like it raises `TypeError` (multiple values for `deleted_only`). Fix: `filters.pop('deleted_only', None)` next to the existing `include_deleted` pop.
+- The `/transactions/from-receipt` and `/transactions/cash` routes use `bool(data.get(...))`, so the JSON string `"false"` becomes `True`. For `is_withdrawal` this flips the amount's sign.
+- The `skip_ocr` upload check duplicates the old three-spelling logic, so an HTML checkbox's `on` reads as false. `keep_overrides` in reprocess uses raw JSON truthiness.
+- `validate_transaction_filters` validates sort against `TRANSACTION_UPDATABLE_FIELDS`, while `TRANSACTION_SORT_FIELDS` is defined but unused. This looks unintended.
+
 
 ## 25. `paginated_response` infers `has_more` from the page size — mostly fixed on unmerged branch
 > `feature/hide-uploads-without-transactions` already implements the fix below

@@ -45,13 +45,6 @@ IN_RANGE_TYPE_ERROR = pytest.mark.xfail(
     strict=True,
 )
 
-BOOLEAN_FIELDS_NEVER_FAIL = pytest.mark.xfail(
-    reason="validate_boolean_fields() writes straight into validator.validated "
-           "via parse_bool_from_string, so unparseable input silently becomes "
-           "False instead of a validation error - backlog",
-    strict=True,
-)
-
 
 # --------------------------------------------------------------------------- #
 # ValidationResult / ValidationError
@@ -255,11 +248,24 @@ class TestAsBoolAndStripString:
 
     @pytest.mark.parametrize('value,expected', [
         ('true', True), ('TRUE', True), ('1', True), ('yes', True),
+        ('on', True), ('y', True), ('t', True),
         ('false', False), ('no', False), ('0', False), ('', False),
+        ('off', False), ('n', False), ('f', False),
         (True, True), (False, False),
     ])
     def test_as_bool(self, value, expected):
         assert FieldValidator('f', value).as_bool().get_result().value is expected
+
+    @pytest.mark.parametrize('value', ['maybe', 'ture', '2'])
+    def test_as_bool_rejects_unrecognised_strings(self, value):
+        result = FieldValidator('f', value).as_bool().get_result()
+        assert result.is_valid is False
+        assert result.error.field == 'f'
+        assert result.error.message == 'f must be a boolean (true or false)'
+
+    def test_as_bool_failure_stops_the_chain(self):
+        validator = FieldValidator('f', 'maybe').as_bool().is_type(bool)
+        assert len(validator.errors) == 1
 
     def test_as_bool_leaves_none_alone(self):
         assert FieldValidator('f', None).optional().as_bool().get_result().value is None
@@ -362,13 +368,25 @@ class TestTransformers:
 
 class TestParseBoolFromString:
 
-    @pytest.mark.parametrize('value', ['true', 'True', 'TRUE', '1', 'yes', 'YES'])
+    @pytest.mark.parametrize('value', [
+        'true', 'True', 'TRUE', '1', 'yes', 'YES', 'on', 'On', 'y', 'Y', 't', 'T',
+    ])
     def test_truthy_strings(self, value):
         assert parse_bool_from_string(value) is True
 
-    @pytest.mark.parametrize('value', ['false', 'no', '0', '', 'off'])
-    def test_everything_else_is_false(self, value):
+    @pytest.mark.parametrize('value', [
+        'false', 'False', 'FALSE', '0', 'no', 'NO', 'off', 'n', 'N', 'f', 'F',
+    ])
+    def test_falsy_strings(self, value):
         assert parse_bool_from_string(value) is False
+
+    def test_empty_string_is_false(self):
+        """`?flag=` has always meant False; kept so existing clients don't 400."""
+        assert parse_bool_from_string('') is False
+
+    def test_surrounding_whitespace_is_ignored(self):
+        assert parse_bool_from_string(' true ') is True
+        assert parse_bool_from_string(' off\n') is False
 
     def test_none_stays_none(self):
         assert parse_bool_from_string(None) is None
@@ -382,9 +400,11 @@ class TestParseBoolFromString:
         assert parse_bool_from_string(0) is False
         assert parse_bool_from_string([]) is False
 
-    def test_unrecognised_string_is_false_not_an_error(self):
-        """'maybe' is indistinguishable from 'false' - see backlog."""
-        assert parse_bool_from_string('maybe') is False
+    @pytest.mark.parametrize('value', ['maybe', 'ture', 'yess', '2', 'null'])
+    def test_unrecognised_string_raises(self, value):
+        """A typo must not be indistinguishable from 'false'."""
+        with pytest.raises(ValueError):
+            parse_bool_from_string(value)
 
 
 # --------------------------------------------------------------------------- #
@@ -558,11 +578,52 @@ class TestValidateBooleanFields:
         validate_boolean_fields(validator, {'is_kids': 'false'}, ['is_kids'])
         assert validator.validated == {'is_kids': False}
 
-    @BOOLEAN_FIELDS_NEVER_FAIL
-    def test_unparseable_value_is_an_error(self):
+    @pytest.mark.parametrize('value,expected', [
+        ('on', True), ('y', True), ('t', True),
+        ('off', False), ('n', False), ('f', False),
+    ])
+    def test_accepts_common_spellings(self, value, expected):
         validator = RequestValidator({})
-        validate_boolean_fields(validator, {'is_kids': 'maybe'}, ['is_kids'])
+        validate_boolean_fields(validator, {'is_kids': value}, ['is_kids'])
+        assert validator.validated == {'is_kids': expected}
+
+    @pytest.mark.parametrize('value', ['maybe', 'ture', '2'])
+    def test_unparseable_value_is_an_error(self, value):
+        validator = RequestValidator({})
+        validate_boolean_fields(validator, {'is_kids': value}, ['is_kids'])
         assert validator.is_valid() is False
+        assert 'is_kids' not in validator.validated
+
+    def test_error_names_the_field(self):
+        validator = RequestValidator({})
+        validate_boolean_fields(
+            validator, {'include_deleted': 'ture'}, ['include_deleted'])
+        assert validator.get_errors() == [{
+            'field': 'include_deleted',
+            'message': 'include_deleted must be a boolean (true or false)',
+            'code': 'transform_error',
+        }]
+
+    def test_one_bad_field_does_not_block_the_others(self):
+        validator = RequestValidator({})
+        validate_boolean_fields(
+            validator,
+            {'is_kids': 'maybe', 'is_credit': 'true'},
+            ['is_kids', 'is_credit'],
+        )
+        assert validator.is_valid() is False
+        assert validator.validated == {'is_credit': True}
+
+    def test_works_with_multidict(self):
+        validator = RequestValidator({})
+        validate_boolean_fields(
+            validator, MultiDict([('deleted_only', 'maybe')]), ['deleted_only'])
+        assert validator.first_error_message() == (
+            'deleted_only must be a boolean (true or false)')
+
+    def test_is_chainable(self):
+        validator = RequestValidator({})
+        assert validate_boolean_fields(validator, {}, []) is validator
 
 
 class TestAddStringFilters:

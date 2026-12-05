@@ -28,7 +28,6 @@ from src.api.utils.validators import (
     add_string_filters,
     require_at_least_one,
     apply_defaults,
-    parse_bool_from_string,
 )
 from src.services.receipt_links import ReceiptLinkService
 from src.utils.logging import ContextLogger, log_route
@@ -172,9 +171,8 @@ def validate_transaction_search(data: dict) -> dict:
         validator.field('date_tolerance_days').optional().transform(parse_int).in_range(min_val=0))
     validator.validate_field('limit',
         validator.field('limit').optional().transform(parse_int).in_range(1, 200))
-
-    if 'include_matched' in data:
-        validator.validated['include_matched'] = parse_bool_from_string(data['include_matched'])
+    validator.validate_field('include_matched',
+        validator.field('include_matched').optional().as_bool())
 
     apply_defaults(validator.validated, {
         'amount_tolerance': current_app.config['RECEIPT_MATCH_AMOUNT_TOLERANCE'],

@@ -650,7 +650,10 @@ def delete_receipt(receipt_id: int):
         raise not_found('Receipt', receipt_id)
 
     if receipt.get('status') == 'linked':
-        force = parse_bool_from_string(request.args.get('force', 'false'))
+        try:
+            force = parse_bool_from_string(request.args.get('force', 'false'))
+        except ValueError:
+            raise invalid_value('force must be a boolean (true or false)', field='force')
         if not force:
             error = has_dependencies('Receipt', 'transaction')
             error.details['transaction_id'] = receipt.get('linked_transaction_id')
