@@ -11,18 +11,11 @@ The categorizer is stubbed, so no database is involved.
 """
 import pandas as pd
 import pytest
+import warnings
 
 from src.statements.base import StatementProcessor
 from src.statements.configs.revolut import REVOLUT_CURRENT
 from src.statements.processors.revolut import RevolutStatementProcessor
-
-
-NUMERIC_MERCHANT = pytest.mark.xfail(
-    reason="_parse_description calls .strip() on the raw Merchant value, so a "
-           "merchant pandas typed as a number (e.g. a CSV cell of '7874') "
-           "raises AttributeError and kills the whole import - backlog",
-    strict=True,
-)
 
 
 class StubCategorizer:
@@ -206,25 +199,44 @@ class TestMerchantEnrichment:
             'Card Payment - Tesco', 'Transfer', 'Card Payment - Lidl'
         ]
 
-    def test_merchant_whitespace_is_not_stripped_from_the_output(self, processor):
-        """The guard strips before testing, but the value is appended raw."""
+    def test_merchant_whitespace_is_stripped(self, processor):
         rows = [row(Description='Card Payment', Merchant=' Tesco ')]
         result = processor.process_statement(rows)
-        assert result['description'][0] == 'Card Payment -  Tesco '
+        assert result['description'][0] == 'Card Payment - Tesco'
 
-    @NUMERIC_MERCHANT
     def test_numeric_merchant_is_coerced_not_fatal(self, processor):
         rows = [row(Description='Card Payment', Merchant=12345)]
         result = processor.process_statement(rows)
         assert result['description'][0] == 'Card Payment - 12345'
 
-    @NUMERIC_MERCHANT
     def test_one_numeric_merchant_does_not_kill_the_whole_import(self, processor):
         rows = [
             row(Description='A', Merchant='Tesco'),
             row(Description='B', Merchant=12345),
         ]
         assert len(processor.process_statement(rows)) == 2
+
+    def test_nan_merchant_leaves_description_alone(self, processor):
+        rows = [row(Description='Card Payment', Merchant=float('nan'))]
+        result = processor.process_statement(rows)
+        assert result['description'][0] == 'Card Payment'
+
+    def test_enrichment_emits_no_future_warning(self, processor):
+        rows = [row(Merchant='Tesco'), row(Merchant=None)]
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', FutureWarning)
+            processor.process_statement(rows)
+
+    def test_numeric_merchant_survives_currency_filtering(self, processor):
+        """Object column left holding only a number once the USD row is gone."""
+        rows = [
+            row(Description='A', Currency='USD', Merchant='Amazon'),
+            row(Description='B', Currency='EUR', Merchant=12345),
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', FutureWarning)
+            result = processor.process_statement(rows)
+        assert result['description'].tolist() == ['B - 12345']
 
 
 # --------------------------------------------------------------------------- #

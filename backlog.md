@@ -1081,57 +1081,29 @@ Not done (see follow-ups):
   `EMPTY_INJECTION_IGNORED` (1 test).
 - **Risk:** very low. Nothing in `src/` passes an empty dict today.
 
-## 14. Revolut `_parse_description` — dead `fillna` that breaks in pandas 3.0
-- **Where:** `src/statements/processors/revolut.py`, `_parse_description()`.
-- **Symptom:** `df['Merchant'].fillna('', inplace=True)` is chained assignment
-  on a temporary Series. It already does nothing, and pandas says so:
-  > FutureWarning: A value is trying to be set on a copy of a DataFrame or
-  > Series through chained assignment using an inplace method. The behavior
-  > will change in pandas 3.0. This inplace method will never work because the
-  > intermediate object on which we are setting values always behaves as a copy.
+## 14. [FIXED] Revolut _parse_description — dead fillna / chained assignment
+Where: src/statements/processors/revolut.py, _parse_description().
+Was: df['Merchant'].fillna('', inplace=True) was chained assignment on a temporary Series: a no-op that emitted a FutureWarning on every merchant test. The enrichment itself was a row-wise df.apply(..., axis=1).
+Resolution: deleted the fillna line and replaced the apply with a vectorised Series.where. Nulls are masked with raw.notna() rather than filled, because fillna('') on an object column holding only numbers emits a separate "Downcasting object dtype arrays" FutureWarning on pandas 2.2+. The merchant is cast with .astype(str) and stripped before appending.
+Behaviour changes:
+  - Merchant whitespace is now stripped in the output (' Tesco ' gives 'Card Payment - Tesco').
+  - Numeric merchants no longer raise (closes #15).
+  - A null description with a merchant stays null instead of becoming 'nan - Tesco'. Only matters if the base _parse_description can leave nulls.
+Correction to the original entry: pandas 3.0 would not have turned this into an error. The line would have stayed a silent no-op and the warning would have changed class to ChainedAssignmentError.
+Tests: tests/test_statements/test_processors_revolut.py.
+  - test_merchant_whitespace_is_not_stripped_from_the_output replaced by test_merchant_whitespace_is_stripped.
+  - Added test_nan_merchant_leaves_description_alone, test_enrichment_emits_no_future_warning, test_numeric_merchant_survives_currency_filtering.
+Open follow-ups:
+  - [x] Add filterwarnings = error::FutureWarning to pytest.ini. Run the full suite first; other FutureWarnings elsewhere will start failing tests.
+  - [ ] After the pandas 3.0 bump, add an error entry for pandas.errors.ChainedAssignmentError, which error::FutureWarning will not catch.
+  - See #36 for numeric merchants rendering as '7874.0'.
 
-  The code is correct today only because the `lambda` below it re-checks with
-  `pd.notna(row.get('Merchant'))`, so the no-op `fillna` is never load-bearing.
-  The project pins `pandas>=2.3.3`, so a 3.0 bump would turn the warning into
-  an error.
-- **Fix:** delete the line — the `pd.notna` guard already covers nulls. If you
-  prefer to keep the normalisation, write it as
-  `df['Merchant'] = df['Merchant'].fillna('')`.
-  While in here, the `df.apply(..., axis=1)` is a row-wise Python loop over the
-  whole statement; a vectorised version would be both faster and simpler:
-  ```python
-  merchant = df['Merchant'].fillna('').astype(str).str.strip()
-  df['description'] = df['description'].where(
-      merchant == '', df['description'] + ' - ' + merchant
-  )
-  ```
-  That also fixes #15 and drops the trailing-whitespace oddity pinned in
-  `test_merchant_whitespace_is_not_stripped_from_the_output`.
-- **Tests:** none marked — current behaviour is correct, so this is a latent
-  failure. `tests/test_statements/test_processors_revolut.py` emits the
-  FutureWarning on every merchant test, which is the visible signal.
-- **Risk:** low now, breaks on a pandas major bump. Worth pairing with a
-  `filterwarnings = error::FutureWarning` entry in `pytest.ini` so the next
-  one of these is caught at write time rather than at upgrade time.
-
-## 15. Revolut merchant enrichment crashes on a numeric merchant value
-- **Where:** `src/statements/processors/revolut.py`, `_parse_description()`.
-- **Symptom:** the guard is
-  `pd.notna(row.get('Merchant')) and row.get('Merchant', '').strip()`.
-  `.strip()` is called on the raw cell value, so if pandas types the Merchant
-  column as numeric — a CSV where the merchant is something like `7874`, or a
-  column that is mostly blank with a few numeric-looking entries — the row
-  raises `AttributeError: 'int' object has no attribute 'strip'`.
-  Because this happens inside `df.apply`, one bad cell aborts the entire
-  import with a 500; the user loses the whole file over one row.
-- **Fix:** coerce before testing — `str(row.get('Merchant', '')).strip()` — or
-  adopt the vectorised rewrite in #14, which casts with `.astype(str)` and
-  fixes both at once.
-- **Tests:** `tests/test_statements/test_processors_revolut.py`, marker
-  `NUMERIC_MERCHANT` (2 tests: the value should be coerced, and one bad row
-  shouldn't take down the rest of the file).
-- **Risk:** low likelihood, total failure when hit. Untriggerable today because
-  `RevolutStatementProcessor` isn't wired up (see #16).
+## 15. [FIXED by #14] Revolut merchant enrichment crashes on a numeric merchant value
+Where: src/statements/processors/revolut.py, _parse_description().
+Was: .strip() was called on the raw Merchant cell inside df.apply, so one numeric cell raised AttributeError and aborted the whole import.
+Resolution: fixed by the vectorised rewrite in #14, which casts the column with .astype(str) before any string operation. A numeric merchant is now appended as text and the other rows are unaffected.
+Tests: NUMERIC_MERCHANT marker removed (it was strict xfail, so it had to go). test_numeric_merchant_is_coerced_not_fatal and test_one_numeric_merchant_does_not_kill_the_whole_import now run as normal tests.
+Residual: the "mostly blank with a few numeric-looking entries" case no longer crashes but renders with a float suffix; see #NN.
 
 ## 16. Revolut custom processor is written but not registered
 - **Where:** `src/statements/registry.py`, `CUSTOM_PROCESSORS`.
@@ -1598,3 +1570,10 @@ Where: src/statements/base.py, _normalise_indicator().
 Symptom: an Excel indicator column read as floats gives '1.0', which doesn't match a configured '1', so those rows become debits.
 Fix: normalise integral floats to their integer string form before comparing.
 Risk: low; unlikely for CR/DR-style flags, only for numeric indicator codes.
+
+## 36. Revolut numeric merchant renders as '7874.0' when the column has blanks
+Where: src/statements/processors/revolut.py, _parse_description(), and wherever the export is read into a DataFrame.
+Symptom: if the Merchant column is entirely numeric apart from blanks, pandas types it as float64, so .astype(str) turns 7874 into '7874.0' and the description becomes 'Card Payment - 7874.0'. Columns that also contain text merchants are unaffected.
+Fix: read Merchant as text at load time (e.g. dtype=str for that column) so the processor never sees a float. A fallback is to format integer-valued floats without the suffix in _parse_description.
+Tests: none yet. Add one with Merchant values [7874, None] expecting 'Card Payment - 7874'.
+Risk: low. Cosmetic, but the suffix could stop a categorizer rule from matching. Untriggerable today because RevolutStatementProcessor isn't wired up (see #16).
