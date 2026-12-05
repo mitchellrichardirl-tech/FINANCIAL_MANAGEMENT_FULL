@@ -47,6 +47,12 @@ class AmountConfig:
       3. **Amount + indicator** — one unsigned column plus a "CR"/"DR" flag.
          → set `amount_column`, `credit_indicator_column`,
            `credit_indicator_value`
+         → optionally set `debit_indicator_value` to get a warning for rows
+           whose indicator matches neither value.
+
+         Indicator matching ignores case and surrounding whitespace, so
+         'CR', 'cr' and ' Cr ' are all the same. Rows that don't match
+         `credit_indicator_value` are treated as debits.
 
     Output convention regardless of input: debits are negative, credits
     positive (`debit_is_negative=True`). Flip that if your downstream
@@ -55,15 +61,18 @@ class AmountConfig:
     # Option 1: Separate credit/debit columns
     credit_column: Optional[str] = None
     debit_column: Optional[str] = None
-    
-    # Option 2: Single amount column with sign or indicator
+
+    # Option 3: Single amount column plus a credit/debit indicator
     amount_column: Optional[str] = None
     credit_indicator_column: Optional[str] = None
     credit_indicator_value: Optional[str] = None
-    
-    # Option 3: Single amount column, negative = debit
+    # Only used to flag unrecognised indicators. It does not change how rows
+    # are classified: anything that isn't the credit value is still a debit.
+    debit_indicator_value: Optional[str] = None
+
+    # Option 2: Single amount column, negative = debit
     signed_amount: bool = False
-    
+
     # Common settings
     currency_symbols: list[str] = field(default_factory=lambda: ['€', '$', '£'])
     decimal_separator: str = '.'
@@ -626,19 +635,82 @@ class StatementProcessor(ABC):
     ) -> pd.DataFrame:
         """Handle statements with amount + credit indicator."""
         df['amount'] = df[cfg.amount_column].apply(self._clean_amount)
-        
-        if cfg.credit_indicator_column:
-            df['is_credit'] = (
-                df[cfg.credit_indicator_column] == cfg.credit_indicator_value
-            )
-            # Apply sign based on credit/debit
-            if cfg.debit_is_negative:
-                df.loc[~df['is_credit'], 'amount'] *= -1
-        else:
+
+        if not cfg.credit_indicator_column:
             # Assume all positive, user must handle sign elsewhere
             df['is_credit'] = True
-            
+            return df
+
+        indicator = df[cfg.credit_indicator_column].map(self._normalise_indicator)
+        credit_value = self._normalise_indicator(cfg.credit_indicator_value)
+
+        # A blank indicator never counts as a credit. Otherwise a config with
+        # a missing/blank credit_indicator_value would turn every empty cell
+        # into a credit.
+        df['is_credit'] = (indicator == credit_value) & (indicator != '')
+
+        if cfg.debit_indicator_value is not None:
+            self._warn_unrecognised_indicators(df, cfg, indicator)
+
+        # Apply sign based on credit/debit
+        if cfg.debit_is_negative:
+            df.loc[~df['is_credit'], 'amount'] *= -1
+
         return df
+
+    @staticmethod
+    def _normalise_indicator(value: Any) -> str:
+        """
+        Canonical form for credit/debit indicator comparison.
+
+        Strips surrounding whitespace (fixed-width exports converted to CSV
+        pad their fields) and casefolds ('cr' == 'CR'). Nulls become '' so
+        they can't accidentally match the literal strings 'nan' or 'None'.
+        """
+        if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+            return ''
+        return str(value).strip().casefold()
+
+    def _warn_unrecognised_indicators(
+        self, df: pd.DataFrame, cfg: AmountConfig, indicator: pd.Series
+    ) -> None:
+        """
+        Record a warning for rows whose indicator is neither the credit nor
+        the debit value. Those rows are still treated as debits, but the
+        user gets told instead of a silent sign flip.
+        """
+        debit_value = self._normalise_indicator(cfg.debit_indicator_value)
+        unrecognised = ~df['is_credit'] & (indicator != debit_value)
+        count = int(unrecognised.sum())
+        if count == 0:
+            return
+
+        col = cfg.credit_indicator_column
+        samples = (
+            df.loc[unrecognised, col].astype(str).drop_duplicates().head(5).tolist()
+        )
+        logger.warning(
+            f"{count}/{len(df)} rows have an unrecognised indicator in {col!r} "
+            f"(expected {cfg.credit_indicator_value!r} or "
+            f"{cfg.debit_indicator_value!r}); treated as debits | "
+            f"samples: {samples}"
+        )
+        self.warnings.append(ProcessingWarning(
+            code='INDICATOR_UNRECOGNISED',
+            message=(
+                f"{count} of {len(df)} rows had a value in column '{col}' that "
+                f"is neither '{cfg.credit_indicator_value}' nor "
+                f"'{cfg.debit_indicator_value}'. They were treated as debits."
+            ),
+            details={
+                'count': count,
+                'total': len(df),
+                'column': col,
+                'credit_indicator_value': cfg.credit_indicator_value,
+                'debit_indicator_value': cfg.debit_indicator_value,
+                'sample_values': samples,
+            },
+        ))
 
     def _clean_amount(self, value: Any) -> float:
         """Convert a currency string to float."""

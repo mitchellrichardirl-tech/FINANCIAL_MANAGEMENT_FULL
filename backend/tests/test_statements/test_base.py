@@ -21,12 +21,12 @@ BLANK_AMOUNT_COLUMN_ACCEPTED = pytest.mark.xfail(
     strict=True,
 )
 
-CREDIT_INDICATOR_CASE_SENSITIVE = pytest.mark.xfail(
-    reason="_parse_single_amount compares the indicator column with `==`, so "
-           "a 'cr' row in a config expecting 'CR' is silently treated as a "
-           "debit and has its sign flipped - backlog",
-    strict=True,
-)
+# CREDIT_INDICATOR_CASE_SENSITIVE = pytest.mark.xfail(
+#     reason="_parse_single_amount compares the indicator column with `==`, so "
+#            "a 'cr' row in a config expecting 'CR' is silently treated as a "
+#            "debit and has its sign flipped - backlog",
+#     strict=True,
+# )
 
 EMPTY_AFTER_FILTERING = pytest.mark.xfail(
     reason="a statement whose rows are all filtered or dropped reaches "
@@ -758,7 +758,7 @@ class TestIndicatorAmounts:
         result = make_processor(indicator_config()).process_statement(rows)
         assert result['amount'][0] == -5.00
 
-    @CREDIT_INDICATOR_CASE_SENSITIVE
+    # @CREDIT_INDICATOR_CASE_SENSITIVE
     def test_indicator_match_should_be_case_insensitive(self, make_processor):
         """A 'cr' row is a credit. Today it is silently signed as a debit."""
         rows = [{'Date': '15/01/2024', 'Description': 'X',
@@ -767,7 +767,7 @@ class TestIndicatorAmounts:
         assert result['amount'][0] == 5.00
         assert bool(result['is_credit'][0]) is True
 
-    @CREDIT_INDICATOR_CASE_SENSITIVE
+    # @CREDIT_INDICATOR_CASE_SENSITIVE
     def test_indicator_match_should_ignore_surrounding_whitespace(self, make_processor):
         rows = [{'Date': '15/01/2024', 'Description': 'X',
                  'Amount': '5.00', 'Type': ' CR '}]
@@ -794,6 +794,110 @@ class TestIndicatorAmounts:
         result = make_processor(config).process_statement(rows)
         assert result['amount'][0] == 5.00
         assert bool(result['is_credit'][0]) is True
+
+    def test_configured_value_is_normalised_too(self, make_processor, rows):
+        """Case/whitespace in the config itself shouldn't matter either."""
+        config = indicator_config(amount_config=AmountConfig(
+            amount_column='Amount',
+            credit_indicator_column='Type',
+            credit_indicator_value=' cr ',
+        ))
+        result = make_processor(config).process_statement(rows)
+        assert result['amount'].tolist() == [-25.99, 2000.00]
+        assert result['is_credit'].tolist() == [False, True]
+
+    def test_null_indicator_is_a_debit(self, make_processor):
+        rows = [{'Date': '15/01/2024', 'Description': 'X',
+                 'Amount': '5.00', 'Type': None}]
+        result = make_processor(indicator_config()).process_statement(rows)
+        assert result['amount'][0] == -5.00
+        assert bool(result['is_credit'][0]) is False
+
+    def test_missing_credit_value_does_not_match_blank_cells(self, make_processor):
+        """credit_indicator_value=None must not match None/'' cells as credits."""
+        config = indicator_config(amount_config=AmountConfig(
+            amount_column='Amount', credit_indicator_column='Type',
+        ))
+        rows = [
+            {'Date': '15/01/2024', 'Description': 'A', 'Amount': '5.00', 'Type': None},
+            {'Date': '15/01/2024', 'Description': 'B', 'Amount': '5.00', 'Type': ''},
+        ]
+        result = make_processor(config).process_statement(rows)
+        assert result['is_credit'].tolist() == [False, False]
+
+    def test_non_string_indicator_cells_compared_as_strings(self, make_processor):
+        """Excel readers may hand back ints where the JSON config holds strings."""
+        config = indicator_config(amount_config=AmountConfig(
+            amount_column='Amount',
+            credit_indicator_column='Type',
+            credit_indicator_value='1',
+        ))
+        rows = [{'Date': '15/01/2024', 'Description': 'X',
+                 'Amount': '5.00', 'Type': 1}]
+        result = make_processor(config).process_statement(rows)
+        assert result['amount'][0] == 5.00
+
+
+class TestUnrecognisedIndicatorWarning:
+
+    @staticmethod
+    def config(**amount_overrides):
+        kwargs = dict(
+            amount_column='Amount',
+            credit_indicator_column='Type',
+            credit_indicator_value='CR',
+            debit_indicator_value='DR',
+        )
+        kwargs.update(amount_overrides)
+        return indicator_config(amount_config=AmountConfig(**kwargs))
+
+    @staticmethod
+    def row(indicator, amount='5.00'):
+        return {'Date': '15/01/2024', 'Description': 'X',
+                'Amount': amount, 'Type': indicator}
+
+    def test_no_warning_without_debit_indicator_value(self, make_processor):
+        """Without a debit value we can't tell 'unrecognised' from 'debit'."""
+        processor = make_processor(indicator_config())
+        processor.process_statement([self.row('other')])
+        assert processor.warnings == []
+
+    def test_no_warning_when_every_indicator_is_recognised(self, make_processor):
+        processor = make_processor(self.config())
+        processor.process_statement([self.row('CR'), self.row(' dr ')])
+        assert processor.warnings == []
+
+    def test_unrecognised_values_warn_but_are_still_debits(self, make_processor):
+        processor = make_processor(self.config())
+        result = processor.process_statement([
+            self.row('CR'), self.row('DR'), self.row('XX'), self.row('XX'),
+        ])
+
+        assert result['amount'].tolist() == [5.00, -5.00, -5.00, -5.00]
+        assert len(processor.warnings) == 1
+        warning = processor.warnings[0]
+        assert warning.code == 'INDICATOR_UNRECOGNISED'
+        assert warning.details['count'] == 2
+        assert warning.details['total'] == 4
+        assert warning.details['column'] == 'Type'
+        assert warning.details['sample_values'] == ['XX']
+
+    def test_blank_indicator_is_unrecognised(self, make_processor):
+        processor = make_processor(self.config())
+        processor.process_statement([self.row('')])
+        assert processor.warnings[0].details['count'] == 1
+
+
+class TestIndicatorConfigSerialization:
+
+    def test_debit_indicator_value_round_trips(self):
+        cfg = TestUnrecognisedIndicatorWarning.config()
+        assert StatementConfig.from_dict(cfg.to_dict()) == cfg
+
+    def test_stored_config_without_debit_indicator_value_loads(self):
+        data = indicator_config().to_dict()
+        del data['amount_config']['debit_indicator_value']
+        assert StatementConfig.from_dict(data).amount_config.debit_indicator_value is None
 
 
 class TestCleanAmount:

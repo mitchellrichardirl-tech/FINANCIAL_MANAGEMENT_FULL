@@ -1014,35 +1014,27 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
 - **Risk:** low. Validation-only change. Check no builtin config in
   `configs/` relies on a falsy column name first (none do today).
 
-## 11. Credit/debit indicator matching is case- and whitespace-sensitive
-- **Where:** `src/statements/base.py`, `_parse_single_amount()`.
-- **Symptom:** the indicator is compared with a bare `==`:
-  `df[cfg.credit_indicator_column] == cfg.credit_indicator_value`.
-  Any row whose indicator doesn't match exactly is treated as a **debit**, and
-  with the default `debit_is_negative=True` its amount is multiplied by `-1`.
-  So a file using `cr`/`dr` instead of `CR`/`DR`, or one with padded values
-  like `' CR '` (common in fixed-width exports converted to CSV), silently
-  flips the sign of every credit. No error, no warning — salary lands as a
-  -2000.00 expense and every report is wrong.
-- **Why it's worse than it looks:** the failure is silent and plausible-looking.
-  Unlike a missing column, nothing in the pipeline flags it, and the numbers
-  are only obviously wrong if someone reconciles against the bank.
-- **Fix:** normalise both sides before comparing — strip and casefold, e.g.
-  `df[col].astype(str).str.strip().str.casefold() == str(value).strip().casefold()`.
-  Then consider warning on values that match **neither** the credit indicator
-  nor an expected debit indicator, since "unrecognised indicator" currently
-  falls through to "debit" indistinguishably from a real debit. That would
-  need a `debit_indicator_value` on `AmountConfig` to do properly.
-- **Tests:** `tests/test_statements/test_base.py`, marker
-  `CREDIT_INDICATOR_CASE_SENSITIVE` (2 tests: lowercase `cr`, padded `' CR '`).
-  `test_unrecognised_indicator_treated_as_debit` is left passing and
-  unmarked — it pins the genuine fall-through behaviour, which is a separate
-  decision from the normalisation fix.
-- **Risk:** low to fix, high impact if left. No builtin config in `configs/`
-  currently sets `credit_indicator_column` (AIB uses split columns; both PTSB
-  configs use split or signed amounts), so the exposure today is entirely via
-  user-defined formats loaded through `from_dict()` — which is also the path
-  with no review step.
+## 11. ~~Credit/debit indicator matching is case- and whitespace-sensitive~~ — CLOSED
+
+Status: Closed <date / commit / PR>.
+
+Where: src/statements/base.py, _parse_single_amount().
+
+Was: the indicator was compared with a bare ==, so 'cr' or ' CR ' in a config expecting 'CR' was silently treated as a debit and had its sign flipped.
+
+Resolution:
+- Both the cell value and credit_indicator_value are now normalised (strip + casefold) before comparing, via a new _normalise_indicator() helper. Null cells normalise to '' rather than 'nan'/'None', and a blank indicator never counts as a credit.
+- Added optional AmountConfig.debit_indicator_value. When set, rows matching neither the credit nor the debit value add an INDICATOR_UNRECOGNISED ProcessingWarning (count, total, column, sample values). It does not change classification: anything that isn't the credit value is still a debit.
+- The new field defaults to None, so stored configs without it still load through from_dict().
+
+Behaviour change: a config with credit_indicator_value='' used to treat blank indicator cells as credits; they are now debits. No builtin config is affected (none sets credit_indicator_column).
+
+Tests: tests/test_statements/test_base.py. The CREDIT_INDICATOR_CASE_SENSITIVE marker is removed and its 2 tests now pass unmarked. 10 tests added: 4 in TestIndicatorAmounts, 4 in TestUnrecognisedIndicatorWarning, 2 in TestIndicatorConfigSerialization. test_unrecognised_indicator_treated_as_debit is unchanged and still passes.
+
+Not done (see follow-ups):
+- credit_indicator_column set without credit_indicator_value is still accepted; every row becomes a debit.
+- Numeric indicator cells read as floats (1.0) won't match a configured '1'.
+- Not checked whether the frontend handles the new INDICATOR_UNRECOGNISED warning code.
 
 ## 12. `get("user:abc")` raises a bare `ValueError` instead of an `AppError`
 - **Where:** `src/statements/registry.py`, `StatementFormatRegistry.get()`.
@@ -1589,3 +1581,20 @@ Not a bug — no test is xfailed for this — but it surfaced while writing
   already marked `xfail(strict=True)` with reason "No UNIQUE constraint on
   accounts.account_name yet - backlog". This entry is that backlog item.
 - **Risk:** low, but the migration fails on a DB that already has duplicates.
+
+## 33. Indicator column without an indicator value is accepted
+Where: src/statements/base.py, StatementConfig.__post_init__().
+Symptom: a config with credit_indicator_column set but credit_indicator_value missing passes validation, and every row is treated as a debit. Silent, same class of failure as #11.
+Fix: reject the combination in __post_init__. Check stored user configs first, since any that have this shape would stop loading through from_dict().
+Risk: low impact today (no builtin config uses indicators); the fix itself can break existing stored configs.
+
+## 34. Frontend handling of INDICATOR_UNRECOGNISED
+Where: wherever processor.warnings is rendered (same path as DATES_UNPARSEABLE).
+Symptom: unverified. If the frontend switches on warning codes, the new code may be dropped or shown generically.
+Fix: confirm it is displayed; add a case if needed.
+
+## 35. Float indicator cells don't match string config values
+Where: src/statements/base.py, _normalise_indicator().
+Symptom: an Excel indicator column read as floats gives '1.0', which doesn't match a configured '1', so those rows become debits.
+Fix: normalise integral floats to their integer string form before comparing.
+Risk: low; unlikely for CR/DR-style flags, only for numeric indicator codes.
