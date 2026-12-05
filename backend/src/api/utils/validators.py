@@ -149,11 +149,11 @@ class FieldValidator:
         return ValidationResult.success(self.value)
 
     def as_bool(self) -> 'FieldValidator':
-        """Parse field as boolean."""
-        if self._stopped:
-            return self
-        self.value = parse_bool_from_string(self.value)
-        return self
+        """Parse field as boolean. An unrecognised value is a validation error."""
+        return self.transform(
+            parse_bool_from_string,
+            f"{self.field_name} must be a boolean (true or false)",
+        )
 
     def strip_string(self) -> 'FieldValidator':
         """Strip whitespace from string values."""
@@ -257,14 +257,37 @@ def validate_pagination(args: Dict) -> Tuple[bool, Dict, Optional[str]]:
     }, None
 
 
+_TRUE_STRINGS = frozenset({'true', 't', '1', 'yes', 'y', 'on'})
+_FALSE_STRINGS = frozenset({'false', 'f', '0', 'no', 'n', 'off', ''})
+
+
 def parse_bool_from_string(value: Any) -> Optional[bool]:
-    """Parse boolean from string representation."""
+    """
+    Parse boolean from string representation.
+
+    None stays None and real bools pass through. Strings are matched
+    case-insensitively, ignoring surrounding whitespace. The empty string
+    is False (what `?flag=` has always meant here).
+
+    Raises:
+        ValueError: for a string that is not a recognised spelling, so that
+            a typo is not silently read as False. Inside a validator chain
+            use FieldValidator.as_bool(), which turns this into a
+            ValidationError.
+
+    Non-string, non-bool values fall back to truthiness.
+    """
     if value is None:
         return None
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
-        return value.lower() in ('true', '1', 'yes')
+        normalised = value.strip().lower()
+        if normalised in _TRUE_STRINGS:
+            return True
+        if normalised in _FALSE_STRINGS:
+            return False
+        raise ValueError(f"Unrecognised boolean value: {value!r}")
     return bool(value)
 
 
@@ -287,7 +310,10 @@ def validate_boolean_fields(validator: RequestValidator, data: dict, field_names
     """Validate multiple boolean fields at once."""
     for field in field_names:
         if field in data:
-            validator.validated[field] = parse_bool_from_string(data[field])
+            # Built from `data`, not validator.field(): callers may pass a
+            # different mapping from the one the validator was created with.
+            validator.validate_field(
+                field, FieldValidator(field, data[field]).optional().as_bool())
     return validator
 
 
