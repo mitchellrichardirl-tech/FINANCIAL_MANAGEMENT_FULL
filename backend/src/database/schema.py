@@ -19,6 +19,7 @@ Table dependency order (foreign keys flow downward):
     accounts
     transactions  ← references accounts, uploads, parties, receipts
 """
+import sqlite3
 
 from src.database.connection import ConnectionManager
 from src.utils.logging import ContextLogger
@@ -548,8 +549,43 @@ class SchemaManager:
                 ON accounts(account_type)
             ''')
 
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_accounts_account_type 
+                ON accounts(account_type)
+            ''')
+
+            self._create_unique_account_name_index(conn)
+
             conn.commit()
             logger.debug("Table ready: accounts")
+
+    def _create_unique_account_name_index(self, conn):
+        """Enforce case-insensitive uniqueness of `accounts.account_name`.
+
+        An existing database may already hold duplicate names, in which
+        case the index cannot be built. Rather than refuse to start
+        (which would stop the user renaming the duplicates through the
+        app), log an error and continue unenforced. The next startup
+        tries again.
+        """
+        try:
+            conn.execute('''
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_account_name_unique
+                ON accounts(lower(account_name))
+            ''')
+        except sqlite3.IntegrityError:
+            duplicates = conn.execute('''
+                SELECT group_concat(account_name, ' / '), group_concat(id)
+                FROM accounts
+                GROUP BY lower(account_name)
+                HAVING COUNT(*) > 1
+            ''').fetchall()
+            details = '; '.join(f"{names} (ids {ids})" for names, ids in duplicates)
+            logger.error(
+                "Cannot enforce unique account names - duplicates exist: "
+                f"{details}. Rename or merge them; the index will be created "
+                "on the next startup."
+            )
 
     def _create_statement_format_table(self):
         """Create the `statement_formats` table and indexes.
