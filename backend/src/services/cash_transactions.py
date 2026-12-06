@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Tuple
 
 from src.database.connection import get_manager
-from src.database.errors import DatabaseError
+from src.database.errors import DatabaseError, SOURCE_GENERATED
 from src.database.repositories.accounts import AccountRepository
 from src.utils.logging import ContextLogger
 
@@ -135,7 +135,7 @@ class CashTransactionService:
                 upload_id,
                 party_id,
                 receipt_id,
-                'generated'
+                SOURCE_GENERATED,
             ),
         )
         new_id = cursor.lastrowid
@@ -327,6 +327,7 @@ class CashTransactionService:
                         upload_id,
                         txn["party_id"],
                         txn["id"],
+                        SOURCE_GENERATED,
                     )
                     for txn in to_generate
                 ]
@@ -336,8 +337,9 @@ class CashTransactionService:
                        (transaction_date, amount, description,
                         cleaned_description, is_credit, is_kids,
                         is_one_off, account_id, upload_id,
-                        party_id, source_transaction_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        party_id, source_transaction_id,
+                        source_relationship)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     params,
                 )
 

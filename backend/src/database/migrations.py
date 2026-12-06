@@ -184,6 +184,53 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        # Bug #18: generate_cash_transactions() wrote cash counterparts with
+        # source_transaction_id but no source_relationship, so the soft-delete
+        # cascade / restore rules in TransactionRepository never saw them.
+        #
+        # Statement 1 marks those rows 'generated'. Scoped to Cash-account
+        # rows in 'generated' uploads - the exact footprint of that code
+        # path - rather than trusting source_transaction_id alone.
+        #
+        # Statement 2 applies the cascade those rows missed: a live
+        # counterpart whose source the user has already deleted is a phantom
+        # Cash balance. deleted_at is copied from the parent; reason 'cascade'
+        # means restoring the parent brings the counterpart back. Only
+        # parents with reason 'user' are handled - that is the only reason
+        # restore_transaction() will cascade back from.
+        #
+        # String literals, not the SOURCE_* / DELETED_REASON_* constants:
+        # a shipped migration must not change meaning if a constant does.
+        #
+        # No is_applied guard: both statements are idempotent, and an
+        # unversioned legacy DB needs this to run, not be stamped past.
+        name="transactions.backfill_generated_relationship",
+        statements=(
+            """
+            UPDATE transactions
+            SET source_relationship = 'generated'
+            WHERE source_transaction_id IS NOT NULL
+              AND source_relationship IS NULL
+              AND account_id IN (SELECT id FROM accounts WHERE account_type = 'cash')
+              AND upload_id  IN (SELECT id FROM uploads  WHERE file_type = 'generated')
+            """,
+            """
+            UPDATE transactions
+            SET deleted_at = (
+                    SELECT p.deleted_at FROM transactions p
+                    WHERE p.id = transactions.source_transaction_id
+                ),
+                deleted_reason = 'cascade'
+            WHERE source_relationship = 'generated'
+              AND deleted_at IS NULL
+              AND source_transaction_id IN (
+                    SELECT id FROM transactions
+                    WHERE deleted_at IS NOT NULL AND deleted_reason = 'user'
+              )
+            """,
+        ),
+    ),
 )
 
 
