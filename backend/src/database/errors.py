@@ -62,3 +62,7 @@ class TransactionRuleError(Exception):
     Deliberately not a subclass of `DatabaseError`: the database is fine,
     the request isn't. Map to HTTP 409 Conflict at the route layer.
     """
+
+
+class DuplicateAccountError(DatabaseError):
+    """An account name collides with an existing account."""

@@ -18,7 +18,7 @@ Typical usage:
 from typing import Optional, Dict, List, Any
 import sqlite3
 
-from src.database.errors import DatabaseError
+from src.database.errors import DatabaseError, DuplicateAccountError
 from src.database.repositories.base import BaseRepository
 from src.utils.logging import ContextLogger
 
@@ -88,7 +88,7 @@ class AccountRepository(BaseRepository):
         except sqlite3.IntegrityError as e:
             if "unique" in str(e).lower():
                 logger.warning(f"Duplicate account name: {account_name}")
-                raise DatabaseError(f"Account already exists: {account_name}") from e
+                raise DuplicateAccountError(f"Account already exists: {account_name}") from e
             logger.error(f"Integrity error adding account: {e}")
             raise DatabaseError(f"Failed to add account: {e}") from e
         except Exception as e:
@@ -140,7 +140,7 @@ class AccountRepository(BaseRepository):
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT * FROM accounts WHERE account_name = ?",
+                    "SELECT * FROM accounts WHERE lower(account_name) = lower(?)",
                     (account_name,),
                 )
                 row = cursor.fetchone()
@@ -346,7 +346,7 @@ class AccountRepository(BaseRepository):
         except sqlite3.IntegrityError as e:
             if "unique" in str(e).lower():
                 logger.warning(f"Duplicate account name on update: {account_name}")
-                raise DatabaseError(
+                raise DuplicateAccountError(
                     f"Account name already exists: {account_name}"
                 ) from e
             logger.error(f"Integrity error updating account {account_id}: {e}")

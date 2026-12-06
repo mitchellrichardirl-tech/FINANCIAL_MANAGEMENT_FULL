@@ -6,7 +6,7 @@ run SQL. The only patched test is the DatabaseError-wrapping check.
 """
 import pytest
 
-from src.database.errors import DatabaseError
+from src.database.errors import DatabaseError, DuplicateAccountError
 from src.database.repositories.accounts import AccountRepository
 
 
@@ -38,10 +38,14 @@ class TestAddAccount:
         b = repo.add_account(account_name='B', account_type='savings')
         assert b['id'] > a['id']
 
-    @pytest.mark.xfail(reason='No UNIQUE constraint on accounts.account_name yet - backlog', strict=True)
     def test_duplicate_name_rejected(self, repo, checking):
         with pytest.raises(DatabaseError):
             repo.add_account(account_name='Main Checking', account_type='checking')
+
+    def test_duplicate_name_rejected_case_insensitively(self, repo, checking):
+        with pytest.raises(DuplicateAccountError):
+            repo.add_account(account_name='MAIN checking', account_type='savings')
+        assert len(repo.get_all_accounts()) == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -88,6 +92,9 @@ class TestReads:
     def test_distinct_types_empty(self, repo):
         assert repo.get_distinct_account_types() == []
 
+    def test_get_by_name_ignores_case(self, repo, checking):
+        assert repo.get_account_by_name('main CHECKING')['id'] == checking['id']
+
 
 # --------------------------------------------------------------------------- #
 # update_account
@@ -117,6 +124,16 @@ class TestUpdateAccount:
     def test_update_persists(self, repo, checking):
         repo.update_account(checking['id'], account_name='Persisted')
         assert repo.get_account_by_id(checking['id'])['account_name'] == 'Persisted'
+
+    def test_rename_onto_existing_name_rejected(self, repo, checking):
+        other = repo.add_account(account_name='Savings', account_type='savings')
+        with pytest.raises(DuplicateAccountError):
+            repo.update_account(other['id'], account_name='main checking')
+        assert repo.get_account_by_id(other['id'])['account_name'] == 'Savings'
+
+    def test_recasing_own_name_allowed(self, repo, checking):
+        updated = repo.update_account(checking['id'], account_name='MAIN CHECKING')
+        assert updated['account_name'] == 'MAIN CHECKING'
 
 
 # --------------------------------------------------------------------------- #
@@ -174,3 +191,12 @@ class TestErrorWrapping:
         with pytest.raises(DatabaseError) as exc:
             repo.get_all_accounts()
         assert 'Failed to get' in str(exc.value) or 'account' in str(exc.value).lower()
+
+
+class TestEnsureCashAccount:
+    def test_idempotent(self, repo):
+        assert repo.ensure_cash_account()['id'] == repo.ensure_cash_account()['id']
+
+    def test_reuses_existing_account_regardless_of_case(self, repo):
+        existing = repo.add_account(account_name='cash', account_type='cash')
+        assert repo.ensure_cash_account()['id'] == existing['id']

@@ -1585,24 +1585,27 @@ the event, but loudly.
 
 # Account bugs
 
-## 32. Duplicate account names are accepted
-- **Where:** `src/database/schema.py` (`accounts` table),
-  `src/database/repositories/accounts.py` `add_account()`.
-- **Symptom:** `accounts.account_name` has a plain (non-unique) index, so two
-  accounts can share a name. The statement-upload `AccountSelector` labels
-  accounts by name + type + format, so two same-named accounts of the same
-  type are hard to tell apart and a statement can be imported into the wrong
-  one.
-- **Fix:** decide whether names must be unique (probably yes, maybe
-  case-insensitively). If so, check existing data for duplicates first, then
-  add a migration creating `UNIQUE INDEX ... ON accounts(account_name)` (or
-  `lower(account_name)`), and map the resulting `IntegrityError` to a 409
-  `CONFLICT` in the route. An `INDEX` (not a table constraint) keeps this a
-  one-line migration with no table rebuild.
-- **Test:** `tests/test_database/test_repositories/test_accounts.py::test_duplicate_name_rejected`,
-  already marked `xfail(strict=True)` with reason "No UNIQUE constraint on
-  accounts.account_name yet - backlog". This entry is that backlog item.
-- **Risk:** low, but the migration fails on a DB that already has duplicates.
+## 32. Duplicate account names are accepted — RESOLVED
+Where: src/database/schema.py (accounts table), src/database/repositories/accounts.py (add_account, update_account, get_account_by_name), src/database/errors.py.
+Symptom (original): accounts.account_name had only a plain index, so two accounts could share a name. The statement-upload AccountSelector labels accounts by name + type + format, so same-named accounts of the same type were hard to tell apart and a statement could be imported into the wrong one.
+Decision: account names must be unique, case-insensitively ("Main" and "main" collide).
+Resolution:
+  - Schema: SchemaManager._create_unique_account_name_index() creates
+    UNIQUE INDEX idx_accounts_account_name_unique ON accounts(lower(account_name)).
+    It is called from _create_accounts_table(), so it applies to new and existing databases on startup (CREATE ... IF NOT EXISTS, idempotent). It lives in schema.py rather than migrate() because it is an index, not a column change; no table rebuild needed. The old plain idx_accounts_account_name is left in place.
+  - Existing duplicates: if the index can't be built because duplicates already exist, startup logs an ERROR listing the duplicate names and ids, then continues without enforcement. Creation is retried every startup, so the constraint takes effect once the duplicates are renamed or merged. This was chosen over failing startup so the duplicates can still be fixed through the app.
+  - Repository: add_account / update_account already mapped IntegrityError "unique" to DatabaseError("Account already exists: <name>"). They now raise DuplicateAccountError, a DatabaseError subclass in src/database/errors.py.
+  - get_account_by_name is now case-insensitive (lower(account_name) = lower(?)). Without this, ensure_cash_account() would miss an existing "cash" account, try to insert "Cash", and hit the new index. The index also closes the check-then-insert race in ensure_cash_account() that could previously create two Cash accounts.
+  - API: no route changes. handle_errors -> classify_database_error already matches "already exists" in the message and returns duplicate(entity='Account', field='name'), i.e. 409.
+Tests: tests/test_database/test_repositories/test_accounts.py
+  - test_duplicate_name_rejected: xfail marker removed, now passes.
+  - Added: test_duplicate_name_rejected_case_insensitively, test_get_by_name_ignores_case, test_rename_onto_existing_name_rejected, test_recasing_own_name_allowed, TestEnsureCashAccount (idempotent; reuses an existing lowercase "cash").
+  - Route: POST duplicate (different case) -> 409.
+Residual / follow-ups:
+  - SQLite lower() folds ASCII only, so "Épargne" and "épargne" are still treated as distinct.
+  - Leading/trailing whitespace is not normalised, so "Main" and "Main " are distinct. Consider stripping in validate_create_account / the update validator.
+  - Any DB that had duplicates before this change stays unenforced until they are cleaned up. Watch for the startup ERROR log.
+  - The 409 depends on the repository message containing "already exists". If that wording changes, classify_database_error falls through to a 500.
 
 ## 33. Indicator column without an indicator value is accepted
 Where: src/statements/base.py, StatementConfig.__post_init__().
