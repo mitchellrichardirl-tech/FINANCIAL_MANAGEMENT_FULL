@@ -258,9 +258,12 @@ class TestProtocolDrift:
         """A long sequential batch will sit silent until a proxy times out."""
         assert not hasattr(BatchProcessor, "heartbeat")
 
-    def test_result_data_can_clobber_the_event_envelope(self, run):
-        """result_data is spread last, so a payload key called 'status'
-        overwrites the event status. StreamEventReporter has the same
-        underlying builder, but its payload shape is pinned by a test."""
-        events, _ = run(["a"], processor=lambda i, x: {"status": "hijacked"})
-        assert parse(events[2])["status"] == "hijacked"
+    def test_envelope_wins_over_result_data(self, run):
+        """Backlog 21: a payload key called 'status' must not hijack the event."""
+        events, _ = run(["a"],
+                        processor=lambda i, x: {"status": "hijacked", "receipt_id": 7})
+        event = parse(events[2])
+        assert event["status"] == "success"
+        assert event["file_index"] == 0
+        assert event["filename"] == "a"
+        assert event["receipt_id"] == 7

@@ -77,16 +77,32 @@ class SSEEventBuilder:
         progress: ProgressInfo,
         **extra
     ) -> str:
-        """Create a 'success' event."""
-        return cls._format_event({
+        """
+        Create a 'success' event.
+
+        The envelope (status, file_index, filename, progress, timestamp) always
+        wins over result_data. A payload key that collides with it is dropped
+        and logged, rather than silently turning the event into something the
+        client doesn't recognise as a success. Keys passed via **extra are an
+        explicit choice by the caller and still override everything.
+        """
+        envelope = {
             "status": "success",
             "file_index": index,
             "filename": identifier,
             "progress": progress.to_dict(),
             "timestamp": datetime.now().isoformat(),
-            **result_data,
-            **extra
-        })
+        }
+
+        collisions = envelope.keys() & result_data.keys()
+        if collisions:
+            logger.error(
+                f"success() payload for item {index} ({identifier}) uses reserved "
+                f"envelope keys {sorted(collisions)}; dropping them from the event"
+            )
+
+        payload = {k: v for k, v in result_data.items() if k not in envelope}
+        return cls._format_event({**envelope, **payload, **extra})
 
     @classmethod
     def error(
