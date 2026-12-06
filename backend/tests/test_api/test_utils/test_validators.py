@@ -281,9 +281,6 @@ class TestAsBoolAndStripString:
     def test_strip_string_ignores_none(self):
         assert FieldValidator('s', None).strip_string().is_valid()
 
-    def test_strip_string_ignores_non_strings(self):
-        assert FieldValidator('s', 5).strip_string().get_result().value == 5
-
 
 # --------------------------------------------------------------------------- #
 # RequestValidator
@@ -752,3 +749,30 @@ class TestValidateSingleField:
         )
         assert result.is_valid is True
         assert result.value == 5
+
+
+class TestStripString:
+
+    @pytest.mark.parametrize('value', [123, 1.5, True, ['csv'], {'a': 1}])
+    def test_non_string_is_type_error(self, value):
+        result = FieldValidator('filename', value).strip_string().get_result()
+        assert not result.is_valid
+        assert result.error.code == 'type_error'
+        assert result.error.message == 'filename must be a string'
+
+    def test_strips_whitespace(self):
+        result = FieldValidator('filename', '  a.csv  ').strip_string().get_result()
+        assert result.is_valid and result.value == 'a.csv'
+
+    @pytest.mark.parametrize('value', ['', '   '])
+    def test_empty_after_strip_rejected(self, value):
+        result = FieldValidator('filename', value).strip_string().get_result()
+        assert result.error.code == 'empty_string'
+
+    def test_none_passes_through(self):
+        result = FieldValidator('filename', None).strip_string().get_result()
+        assert result.is_valid and result.value is None
+
+    def test_required_still_reports_required_for_none(self):
+        result = FieldValidator('filename', None).required().strip_string().get_result()
+        assert result.error.code == 'required'

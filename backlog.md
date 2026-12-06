@@ -1504,18 +1504,15 @@ the event, but loudly.
   (`.integer`, `.string`, `.boolean`, …) — a quick way is to import every
   route module and run a payload through each `validate_*` helper.
 
-## 28. `strip_string()` doesn't type-check, so non-strings pass through
+## ✅ FIXED — 28. `strip_string()` doesn't type-check, so non-strings pass through
 - **Where:** `src/api/utils/validators.py`, `FieldValidator.strip_string()`.
-- **Symptom:** the method only acts `if isinstance(self.value, str)`; any
+- **Was:** the method only acts `if isinstance(self.value, str)`; any
   other type is returned unchanged and unreported. `{"filename": 123}`,
   `{"file_type": ["csv"]}` and `{"filename": {"a": 1}}` all validate
   successfully, and the repository then receives a non-string for a TEXT
   column (SQLite will happily store an int there).
-- **Fix:** either make `strip_string()` fail with a `type_error` when the
-  value isn't a `str` (matching `is_type`), or add a separate
-  `.string()` step and chain it explicitly. The first is simpler, but check
-  callers — anything relying on `strip_string()` being a no-op for numbers
-  would start failing.
+- **Fix:** `strip_string()` now fails with a `type_error` when the
+  value isn't a `str` (matching `is_type`).
 - **Test:** `test_uploads.py::TestValidateCreateUpload::test_non_string_filename_rejected`
   is already written and marked `xfail(strict=True)`; remove the marker in
   the same commit as the fix.
