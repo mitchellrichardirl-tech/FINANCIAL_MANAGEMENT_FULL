@@ -156,18 +156,25 @@ class FieldValidator:
         )
 
     def strip_string(self) -> 'FieldValidator':
-        """Strip whitespace from string values."""
+        """Require a string, strip surrounding whitespace, reject if empty.
+
+        None is left untouched so .optional()/.required() keep control of
+        missing values. Any other non-string fails with a type_error,
+        the same error is_type(str, "string") produces.
+        """
         if self._stopped or self.value is None:
             return self
-        if isinstance(self.value, str):
-            self.value = self.value.strip()
-            if not self.value:
-                self.errors.append(ValidationError(
-                    self.field_name,
-                    f"{self.field_name} cannot be empty",
-                    "empty_string"
-                ))
-                self._stopped = True
+        self.is_type(str, "string")
+        if self._stopped:
+            return self
+        self.value = self.value.strip()
+        if not self.value:
+            self.errors.append(ValidationError(
+                self.field_name,
+                f"{self.field_name} cannot be empty",
+                "empty_string"
+            ))
+            self._stopped = True
         return self
 
 

@@ -127,7 +127,6 @@ class TestValidateCreateUpload:
 
     # --- documented gaps: flip these once the behavior is tightened ---
 
-    @pytest.mark.xfail(strict=True, reason="strip_string passes non-strings through")
     def test_non_string_filename_rejected(self, valid_payload):
         valid_payload['filename'] = 123
         with pytest.raises(AppError):
