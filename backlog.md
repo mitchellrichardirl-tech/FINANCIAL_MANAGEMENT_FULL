@@ -1271,30 +1271,46 @@ Related, still open:
   asserts each divergence above. Delete the file alongside the class.
 - **Risk:** none to delete — nothing imports it. Checked 2026-12-05: no
   branch (local or remote) instantiates `BatchProcessor`.
+- Note (from item 21): envelope clobbering is fixed in the shared builder and no
+longer counts as drift. The missing success/error tally, abort path and heartbeat
+still apply.
 
-## 21. `result_data` can overwrite the SSE event envelope
-- **Where:** `src/api/utils/sse.py`, `SSEEventBuilder.success()`.
-- **Symptom:** the payload is spread last:
-  ```python
-  {"status": "success", "file_index": ..., "filename": ..., **result_data, **extra}
-  ```
-  so a worker payload containing `status`, `file_index`, `filename`,
-  `progress` or `timestamp` silently overwrites the envelope. A payload with
-  `status` set turns a success event into something the client won't
-  recognise as a success at all.
-- **Current exposure:** none — `worker_common.success()` uses `receipt_id`,
-  `receipt_status`, `original_filename`, `stored_filename`, `extracted_data`,
-  and there's already a test pinning that it avoids the reserved keys
-  (`test_receipt_stream_processor.py::test_result_data_cannot_clobber_event_envelope`).
-  So this is a latent trap for the *next* worker payload, not a live bug.
-- **Fix:** make the envelope win, by spreading `result_data` first, or nest the
-  payload under a `result` key (a frontend change), or assert in
-  `_format_event()` that the payload and envelope keys don't intersect. The
-  nested option is cleanest but touches the client; the first is a one-line
-  reorder.
-- **Tests:** `test_sse_batch_processor.py::TestProtocolDrift::test_result_data_can_clobber_the_event_envelope`
-  documents the current behaviour.
-- **Risk:** low now, annoying to debug if it ever fires.
+## 21. result_data can overwrite the SSE event envelope — RESOLVED
+Where: src/api/utils/sse.py, SSEEventBuilder.success().
+Was: the payload was spread after the envelope:
+{"status": "success", "file_index": ..., "filename": ..., **result_data, **extra}
+so a worker payload containing status, file_index, filename, progress or
+timestamp silently overwrote the envelope. Latent only: no live payload used those keys.
+
+Fix: the envelope now wins. success() builds the envelope first, drops any
+result_data key that collides with it, and logs the collision via logger.error
+with the item index, identifier and offending keys. Chosen over the alternatives
+because:
+- nesting under a result key needed a frontend change;
+- raising or asserting would report an already-saved receipt as an error, and
+would double-count progress in BatchProcessor;
+- a bare reorder would fix the envelope but silently drop the payload key instead.
+Behaviour notes:
+- Output is byte-identical for non-colliding payloads (envelope keys still come
+first).
+- The collision check uses the envelope dict itself, so new envelope fields are
+protected automatically.
+- result_data is not mutated.
+- **extra still overrides the envelope. This is deliberate and pinned by a test;
+only worker payloads are constrained.
+Tests:
+- New test_sse_event_builder.py covers the builder directly: each envelope key,
+logging, key order, no mutation, extra override. Kept separate so it survives
+item 20 deleting BatchProcessor.
+- test_sse_batch_processor.py: TestProtocolDrift::test_result_data_can_clobber_the_event_envelope removed; replaced by TestEventProtocol::test_envelope_wins_over_result_data.
+- test_receipt_stream_processor.py::test_result_data_cannot_clobber_event_envelope
+kept. It now guards against worker data being dropped rather than the envelope
+being corrupted.
+Open check: confirm StreamEventReporter never passes an envelope key inside
+result_data on purpose. If it does, move that key to **extra. A collision would
+show up as the logger.error line above.
+Risk: none remaining for the envelope. A colliding payload key is dropped from
+the event, but loudly.
 
 # API validation-layer bugs (src/api/utils/validators.py)
 
